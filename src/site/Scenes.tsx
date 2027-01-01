@@ -1,6 +1,7 @@
 import {createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
-import {Glass, GlassContainer, GlassEdge, GlassLayer, GlassRoot, useGlassSizeClass, Vibrant} from '../glass/react';
+import {Glass, GlassContainer, GlassEdge, GlassLayer, GlassRoot, useGlassPlatform, useGlassSizeClass, Vibrant} from '../glass/react';
+import {useCurrentLook} from './glassLook';
 import {ScrollView} from '../glass/scrollView';
 import {frameLoop, frameNow, present} from '../glass/frame';
 import {Button} from '../glass/button';
@@ -260,7 +261,7 @@ function Hero({screen}: SceneProps) {
   return (
     <>
       <section ref={section} id="glass" className="hero" style={{width: W, height: H, marginLeft: -(W - screen.column) / 2}}>
-        <h1 className="site-hidden">Liquid Glass: the iOS 26 material, for React</h1>
+        <h1 className="site-hidden">Liquid Glass for React with iOS 26.5 and experimental iOS 27.2</h1>
         <GlassContainer spacing={0} live={DARK}>
           <Glass variant="text" shape={shape} aria-hidden="true" style={{position: 'absolute', left: Math.round((W - tw) / 2), top: Math.round(Math.max(narrow ? 92 : 96, H * .13)), width: tw, height: th}} />
         </GlassContainer>
@@ -425,6 +426,7 @@ const ALBUMS: {name: string; icon: ReactNode; cover: string; section: string}[] 
   {name: 'Flowers', icon: <Album size={22} />, cover: 'poppies', section: 'Albums'},
 ];
 function Navigation({dark, screen}: SceneProps) {
+  const unifiedSearch = useGlassPlatform().searchTabUnified;
   const [path, setPath] = useState<string[]>([]), [q, setQ] = useState(''), found = PLACES.filter((p) => p.toLowerCase().includes(q.trim().toLowerCase()));
   const [album, setAlbum] = useState(0), [columns, setColumns] = useState<SplitVisibility>('automatic'), a = ALBUMS[album];
   const rows = (section: string) => ALBUMS.map((x, i) => x.section === section ? <SidebarItem key={x.name} icon={x.icon} selected={album === i} onSelect={() => setAlbum(i)}>{x.name}</SidebarItem> : null);
@@ -442,6 +444,7 @@ function Navigation({dark, screen}: SceneProps) {
           <Tab value="search" role="search" title="Search">
             { }
             {pad ? <NavigationStack><NavigationPage background="var(--site-bg)" contentTop={54} toolbar={<SearchBar text={tq} onTextChange={setTq} prompt="Places" />}><div style={{height: 46}} />{results}</NavigationPage></NavigationStack>
+              : unifiedSearch ? <NavigationStack><NavigationPage title="Search" titleDisplayMode="large" background="var(--site-bg)">{results}</NavigationPage></NavigationStack>
               : <div style={{paddingTop: 62}}>{results}</div> }
           </Tab>
         </TabView>)},
@@ -722,18 +725,22 @@ function Apps({dark, screen}: SceneProps) {
   return <Band id="apps" title="Apps" slides={slides} dark={dark} screen={screen} />;
 }
 const INSTALL = 'npm install @robinwongm/liquid-glass';
-const USE = `import {GlassRoot, Glass} from '@robinwongm/liquid-glass';
+function Start() {
+  const {look, tintAmount} = useCurrentLook();
+  const name = look.version === '27' ? 'IOS27_2' : look.tinted ? 'IOS26_5_TINTED' : '';
+  const experimental = look.version === '27' ? '// Experimental iOS 27.2\n' : '';
+  const tint = tintAmount === undefined || tintAmount === .5 ? '' : ` tintAmount={${tintAmount}}`;
+  const code = `import {GlassRoot, Glass${name ? ', ' + name : ''}} from '@robinwongm/liquid-glass';
 import '@robinwongm/liquid-glass/style.css';
 
-<GlassRoot>
+${experimental}<GlassRoot${name ? ` platform={${name}}` : ''}${tint}>
   <img src="photo.jpg" />
   <Glass radius="capsule">Hello</Glass>
 </GlassRoot>`;
-function Start() {
   return (
     <section className="sec sec-start">
       <header id="start" className="sec-head"><h2>Get started</h2></header>
-      <div className="start-code"><Code text={INSTALL} /><Code text={USE} /></div>
+      <div className="start-code"><Code text={INSTALL} /><Code text={code} /></div>
       <p className="start-links"><a className="site-link" href={REPO}>GitHub</a><a className="site-link" href={NPM}>npm</a></p>
       <p className="site-footer">Chromium 157 or later, with WebGPU and HTML-in-Canvas. React 19.<br />Not affiliated with Apple. Video by <a href="https://www.pexels.com/video/close-up-on-flowers-moving-on-wind-10313456/">Dmitry Marchenkov</a> on Pexels; photos from Unsplash.</p>
     </section>

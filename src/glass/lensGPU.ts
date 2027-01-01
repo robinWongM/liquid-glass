@@ -1,18 +1,23 @@
 import {VIBRANT_WGSL as VIBRANT_COLOR_MATRIX_WGSL} from './material/highlight.ts';
 import {shadowA8 as caShadowA8, shadowOpacity as caShadowOpacity} from './render/shadow.ts';
+import {tabSelectionPlan} from './render/transitionBlur.js';
 import {supercircleWGSL} from './shaders';
 
 export interface LensFrame {
+  localScale?: [number, number];
   tint: 'default' | 'orange';
   shadow?: number[];
   warp: number; blur: number;
   provider: number;
   recipe: number;
+  glass?: {h: number; p: number; blur: number};
   inner: [number, number, number];
   key: number[]; fill: number[];
-  large?: {H: number; q: number; curvature: number};
+  aberration?: number;
+  rim?: boolean;
+  large?: {H: number; q: number; curvature: number; rest?: {aberration: number; edge: number; height?: number}};
   rest: {opacity: number; image: {key: string; data: Uint8ClampedArray; w: number; h: number; x: number; y: number} | null;
-    backdrop?: {blur: number; matrix: number[]; size?: [number, number]}};
+    backdrop?: {blur: number; matrix: number[]; size?: [number, number]; corner?: boolean; tabSelection?: boolean; inside?: boolean}};
 }
 
 const WGSL = `
@@ -117,7 +122,8 @@ fn keyFillOver(source: vec4f, dest: vec4f, columns: array<vec4f, 5>) -> vec4f {
   let cov = clamp(0.5 - f.x / fw, 0.0, 1.0);
   let ca = cos(u.fg.w); let sa = sin(u.fg.w);
   let r = vec2f(ca * g.x - sa * g.y, sa * g.x + ca * g.y);
-  let amount = select(0.0, u.fg.x, -f.x < u.fg.y);
+  let z = clamp((-f.x - u.fg.y) / max(u.large2.z, 0.0001), 0.0, 1.0);
+  let amount = select(select(0.0, u.fg.x, -f.x < u.fg.y), u.fg.x * (1.0 - sqrt(z * (2.0 - z))), u.large2.z > 0.0);
   let delta = vec2f(u.fgK.x * r.y, u.fgK.y * r.x) * amount / size;
   var rgb = vec3f(0.0); var alpha = 0.0;
   for (var i = 0; i < 7; i++) {
@@ -131,6 +137,7 @@ fn keyFillOver(source: vec4f, dest: vec4f, columns: array<vec4f, 5>) -> vec4f {
   let edgeT = clamp((f.x - u.fg.z) / max(0.0 - u.fg.z, 0.0001), 0.0, 1.0);
   let edge = select(edgeT, 1.0 - mix(u.large.y, u.large.z, edgeT), u.large.x > 0.5) * cov;
   var c = q8(spectral * edge + before * (1.0 - alpha * edge));
+  if (u.large2.y > 0.5) { return select(mix(before, c, u.innerExtent.w), c, u.large.x > 0.5); }
   if (u.large.x > 0.5) {
     let n = g / lg;
     let kb = keyFillBand(depth, n, derivative, -4.371138828673793e-8, vec2f(-0.7071067690849304, -0.7071067690849304), u.large2.x);
@@ -145,8 +152,8 @@ fn keyFillOver(source: vec4f, dest: vec4f, columns: array<vec4f, 5>) -> vec4f {
 }
 struct Shape { h: f32, w: f32, B: f32, n: vec2f };
 fn shapeAt(P: vec2f) -> Shape {
-  let half = u.rect.zw * 0.5;
-  let p = P - (u.rect.xy + half);
+  let half = u.rect.zw * 0.5 / u.inner.zw;
+  let p = (P - (u.rect.xy + u.rect.zw * 0.5)) / u.inner.zw;
   let R = min(half.x, half.y);
   let K = 1.5286649465560913;
   let E = R * K;
@@ -194,20 +201,38 @@ fn shapeAt(P: vec2f) -> Shape {
   let s = shapeAt(pos.xy);
   return textureLoad(image, vec2i(floor(pos.xy - u.fieldOrigin.xy)), 0) * s.B;
 }
-@fragment fn fsCopy(@builtin(position) at0: vec4f) -> @location(0) vec4f {
-  return textureLoad(image, vec2i(floor(at0.xy + u.fgK.xy - u.fieldOrigin.zw)), 0);
+@fragment fn fsCells(@builtin(position) at0: vec4f) -> @location(0) vec4f {
+  if (u.innerExtent.z >= 0.0) { return textureLoad(image, vec2i(floor(at0.xy + u.rect.xy - u.fieldOrigin.zw)), 0); }
+  let c0 = floor(at0.xy) - u.fgK.x;
+  let c = clamp(c0, vec2f(0.0), u.rect.zw - 1.0);
+  if (u.fgK.y > 0.5 && any(c != c0)) { return vec4f(0.0); }
+  let p = vec2i(u.rect.xy + 4.0 * c - u.fieldOrigin.zw);
+  var s = vec4f(0.0);
+  for (var y = 0; y < 4; y++) { for (var x = 0; x < 4; x++) { s += textureLoad(image, p + vec2i(x, y), 0); } }
+  return s / 16.0;
 }
 @fragment fn fsBackdropOver(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let s = supercircle(pos.xy - u.rect.xy, u.rect.zw, 0.5 * min(u.rect.z, u.rect.w));
-  let c = textureLoad(image, vec2i(floor(pos.xy - u.fieldOrigin.xy)), 0);
+  let local = pos.xy - u.fieldOrigin.xy;
+  var c: vec4f;
+  if (u.innerExtent.z < 0.0) {
+    let c0 = textureSampleLevel(image, smp, (pos.xy - u.fgK.xy) / (4.0 * u.fgK.zw), 0.0);
+    c = vec4f(c0.rgb / max(c0.a, 0.000001), 1.0);
+  } else if (u.innerExtent.z > 0.0) {
+    let last = ceil((u.rect.xy + u.rect.zw - u.fieldOrigin.xy) * u.innerExtent.z) - vec2f(0.5);
+    let p = clamp(local * u.innerExtent.z, vec2f(0.5), max(vec2f(0.5), last));
+    c = textureSampleLevel(image, smp, p / vec2f(textureDimensions(image)), 0);
+  } else {
+    c = textureLoad(image, vec2i(floor(local)), 0);
+  }
   let k = c.rgb / max(c.a, 0.000001);
   let o = clamp(k.r * u.key[0] + k.g * u.key[1] + k.b * u.key[2] + c.a * u.key[3] + u.key[4], vec4f(0.0), vec4f(1.0));
   return vec4f(o.rgb * o.a, o.a) * s * u.innerExtent.w;
 }
 @fragment fn fsUnder(@builtin(position) pos: vec4f) -> @location(0) vec4f { return textureLoad(image, vec2i(floor(pos.xy)), 0); }
 @fragment fn fsImage(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let p = vec2i(floor(pos.xy - u.rect.xy));
-  return textureLoad(image, p, 0) * u.innerExtent.w;
+  let uv = (pos.xy - u.rect.xy) / u.rect.zw;
+  return textureSampleLevel(image, smp, uv, 0.0) * u.innerExtent.w;
 }
 `;
 
@@ -218,7 +243,7 @@ export function createLensPasses(device: GPUDevice) {
   const premul: GPUBlendState = {color: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha'}, alpha: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha'}};
   const pipe = (entryPoint: string, blend?: GPUBlendState) => device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint, targets: [{format: 'rgba8unorm', blend}]}});
   const inner = pipe('fsInner', premul), innerLensed = pipe('fsInnerLensed', premul), provider = pipe('fsProvider'), rest = pipe('fsImage', premul);
-  const warpLayer = pipe('fsWarp'), warpOver = pipe('fsWarpOver', premul), copyLayer = pipe('fsCopy'), backdropOver = pipe('fsBackdropOver', premul);
+  const warpLayer = pipe('fsWarp'), warpOver = pipe('fsWarpOver', premul), cellLayer = pipe('fsCells'), backdropOver = pipe('fsBackdropOver', premul);
   let layer: GPUTexture | null = null;
   const pair = pipe('fsPair', premul), portal = pipe('fsPortal', premul), over = pipe('fsOver', premul);
   const under = pipe('fsUnder', {color: {srcFactor: 'constant', dstFactor: 'one-minus-constant'}, alpha: {srcFactor: 'constant', dstFactor: 'one-minus-constant'}});
@@ -242,7 +267,7 @@ export function createLensPasses(device: GPUDevice) {
     pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
     pass.setPipeline(p);
     if (p === under) pass.setBlendConstant([constant, constant, constant, constant]);
-    const used = p === under ? [2] : p === rest || p === warpOver || p === backdropOver || p === pair || p === portal || p === over ? [0, 2] : p === provider ? [0, 1, 2, 3, 4] : [0, 1, 2, 3];
+    const used = p === under ? [2] : p === rest || p === backdropOver ? [0, 2, 3] : p === warpOver || p === pair || p === portal || p === over ? [0, 2] : p === provider ? [0, 1, 2, 3, 4] : [0, 1, 2, 3];
     pass.setBindGroup(0, device.createBindGroup({layout: p.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: uniform(u)}}, {binding: 1, resource: field.createView()},
       {binding: 2, resource: image.createView()}, {binding: 3, resource: linear}, {binding: 4, resource: (taps ?? image).createView()}].filter((e) => used.includes(e.binding))}));
     pass.draw(3);
@@ -295,7 +320,7 @@ export function createLensPasses(device: GPUDevice) {
       }
       const u = U();
       u.set([rect.x, rect.y, rect.w, rect.h], 0); u.set([0, 0, c.cx, c.cy], 4);
-      u.set([frame.warp * dpr, 36 * dpr, 0, 0], 8); u.set([0, 0, dpr, 0], 12); u.set([rx, ry, c.tex.width, c.tex.height], 20);
+      u.set([frame.warp * dpr, 36 * dpr, ...(frame.localScale ?? [1, 1])], 8); u.set([0, 0, dpr, 0], 12); u.set([rx, ry, c.tex.width, c.tex.height], 20);
       const pass = encoder.beginRenderPass({colorAttachments: [{view: layer.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
       pass.setPipeline(warpLayer);
       pass.setBindGroup(0, device.createBindGroup({layout: warpLayer.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: uniform(u)}}, {binding: 2, resource: c.tex.createView()}, {binding: 3, resource: linear}]}));
@@ -305,41 +330,54 @@ export function createLensPasses(device: GPUDevice) {
       draw(encoder, target, warpOver, u, blankField, out, [rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2]);
       return true;
     },
-    backdrop(encoder: GPUCommandEncoder, {target, source, rect, dpr, frame, blur}: {target: GPUTexture; source?: GPUTexture; rect: {x: number; y: number; w: number; h: number}; dpr: number; frame: LensFrame;
-      blur: (source: GPUTexture, radius: number) => GPUTexture}) {
+    backdrop(encoder: GPUCommandEncoder, {target, source, rect, dpr, frame, redraw, useCells, blur}: {target: GPUTexture; source?: GPUTexture; rect: {x: number; y: number; w: number; h: number}; dpr: number; frame: LensFrame;
+      redraw: boolean; useCells: boolean; blur: (source: GPUTexture, radius: number, plan: ReturnType<typeof tabSelectionPlan>) => GPUTexture}) {
       const b0 = frame.rest.backdrop;
       if (!b0 || !(frame.rest.opacity > 0)) return false;
       const b = b0;
-      if (b.size) { const w = b.size[0] * dpr, h = b.size[1] * dpr; rect = {x: rect.x + (rect.w - w) / 2, y: rect.y + (rect.h - h) / 2, w, h}; }
+      if (b.size) { const w = b.size[0] * dpr, h = b.size[1] * dpr, k = b.corner ? 0 : 0.5; rect = {x: rect.x + (rect.w - w) * k, y: rect.y + (rect.h - h) * k, w, h}; }
+      const plan = !useCells && b.tabSelection ? tabSelectionPlan(rect, dpr, b, redraw) : null;
       const spread = b.blur > 0.01 ? Math.ceil(3 * b.blur * dpr) + 2 : 1;
-      const c = copyOf(encoder, source ?? target, rect.x - spread, rect.y - spread, rect.w + 2 * spread, rect.h + 2 * spread);
+      const lo = (v: number) => (b.inside ? Math.ceil(Math.max(0, v) / 4 - 1e-3) : Math.floor(Math.max(0, v) / 4 + 1e-3)) * 4;
+      const n = (end: number, from: number) => b.inside ? Math.floor((end - from) / 4 + 1e-3) : Math.ceil((end - from) / 4 - 1e-3);
+      const gx = useCells ? lo(rect.x) : plan?.capture.x.start ?? Math.max(0, Math.floor(rect.x) - spread);
+      const gy = useCells ? lo(rect.y) : plan?.capture.y.start ?? Math.max(0, Math.floor(rect.y) - spread);
+      const nx = useCells ? Math.min(n(rect.x + rect.w, gx), Math.floor((target.width - gx) / 4))
+        : Math.min(target.width, plan?.capture.x.end ?? Math.ceil(rect.x + rect.w) + spread) - gx;
+      const ny = useCells ? Math.min(n(rect.y + rect.h, gy), Math.floor((target.height - gy) / 4))
+        : Math.min(target.height, plan?.capture.y.end ?? Math.ceil(rect.y + rect.h) + spread) - gy;
+      if (nx < 1 || ny < 1) return false;
+      const step = useCells ? 4 : 1;
+      const c = useCells || plan ? copyOf(encoder, source ?? target, gx, gy, step * nx, step * ny) :
+        copyOf(encoder, source ?? target, rect.x - spread, rect.y - spread, rect.w + 2 * spread, rect.h + 2 * spread);
       if (!c) return false;
-      const rx = Math.max(0, Math.floor(rect.x) - spread), ry = Math.max(0, Math.floor(rect.y) - spread);
-      const rw = Math.min(target.width, Math.ceil(rect.x + rect.w) + spread) - rx, rh = Math.min(target.height, Math.ceil(rect.y + rect.h) + spread) - ry;
-      if (rw <= 0 || rh <= 0) return false;
-      if (!layer || layer.width !== rw || layer.height !== rh) {
+      const pad = !useCells ? 0 : b.blur > 0.01 ? Math.ceil(3 * b.blur * dpr / 4) + 2 : 1, tw = nx + 2 * pad, th = ny + 2 * pad;
+      if (!layer || layer.width !== tw || layer.height !== th) {
         if (layer) retired.push(layer);
-        layer = device.createTexture({size: [rw, rh], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT});
+        layer = device.createTexture({size: [tw, th], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT});
       }
       const u = U();
-      u.set([rect.x, rect.y, rect.w, rect.h], 0); u.set([0, 0, c.cx, c.cy], 4); u.set([rx, ry, c.tex.width, c.tex.height], 20);
+      u[14] = useCells ? -1 : 0;
+      u.set([gx, gy, nx, ny], 0); u.set([0, 0, c.cx, c.cy], 4); u.set([pad, b.inside ? 1 : 0, 0, 0], 20);
       const pass = encoder.beginRenderPass({colorAttachments: [{view: layer.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
-      pass.setPipeline(copyLayer);
-      pass.setBindGroup(0, device.createBindGroup({layout: copyLayer.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: uniform(u)}}, {binding: 2, resource: c.tex.createView()}]}));
+      pass.setPipeline(cellLayer);
+      pass.setBindGroup(0, device.createBindGroup({layout: cellLayer.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: uniform(u)}}, {binding: 2, resource: c.tex.createView()}]}));
       pass.draw(3); pass.end();
-      const out = b.blur > 0.01 ? blur(layer, b.blur) : layer;
-      u.set([rx, ry, 0, 0], 4); u.set(columns(b.matrix), 24); u[15] = Math.min(1, frame.rest.opacity);
+      const out = b.blur > 0.01 ? blur(layer, b.blur / step, plan) : layer;
+      if (plan) u[14] = 1 / plan.downsample;
+      u.set([gx, gy, 0, 0], 4);
+      u.set([rect.x, rect.y, rect.w, rect.h], 0); u.set([gx - 4 * pad, gy - 4 * pad, tw, th], 20); u.set(columns(b.matrix), 24); u[15] = Math.min(1, frame.rest.opacity);
       draw(encoder, target, backdropOver, u, blankField, out, [rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2]);
       return true;
     },
     fade(encoder: GPUCommandEncoder, {target, sample, rect, dpr, frame}: {target: GPUTexture; sample: GPUTexture; rect: {x: number; y: number; w: number; h: number}; dpr: number; frame: LensFrame}) {
-      if (frame.large) return;
+      if (frame.large || frame.glass) return;
       const a = 1 - Math.max(0, Math.min(1, frame.provider));
       if (!(a > 0)) return;
       const m = 40 * dpr;
       draw(encoder, target, under, U(), blankField, sample, [rect.x - m, rect.y - m, rect.w + 2 * m, rect.h + 2 * m], a);
     },
-    rest(encoder: GPUCommandEncoder, {target, rect, frame}: {target: GPUTexture; rect: {x: number; y: number}; frame: LensFrame}) {
+    rest(encoder: GPUCommandEncoder, {target, rect, frame, scale}: {target: GPUTexture; rect: {x: number; y: number}; frame: LensFrame; scale: [number, number]}) {
       const im = frame.rest.image;
       if (!im || !(frame.rest.opacity > 0)) return;
       let tex = images.get(im.key);
@@ -349,9 +387,12 @@ export function createLensPasses(device: GPUDevice) {
         images.set(im.key, tex);
         if (images.size > 48) { const [k, v] = images.entries().next().value!; retired.push(v); images.delete(k); }
       }
-      const x = Math.round(rect.x + im.x), y = Math.round(rect.y + im.y), u = U();
-      u.set([x, y, im.w, im.h], 0); u[15] = Math.min(1, frame.rest.opacity);
-      draw(encoder, target, rest, u, blankField, tex, [x, y, im.w, im.h]);
+      const [sx, sy] = scale, u = U();
+      const x = sx === 1 ? Math.round(rect.x + im.x) : rect.x + im.x * sx;
+      const y = sy === 1 ? Math.round(rect.y + im.y) : rect.y + im.y * sy;
+      const dst = [x, y, im.w * sx, im.h * sy];
+      u.set(dst, 0); u[15] = Math.min(1, frame.rest.opacity);
+      draw(encoder, target, rest, u, blankField, tex, dst);
     },
     encode(encoder: GPUCommandEncoder, {target, rect, field, dpr, frame, scale = [1, 1], source}: {target: GPUTexture; rect: {x: number; y: number; w: number; h: number}; field: {texture: GPUTexture; origin: number[]}; dpr: number; frame: LensFrame; scale?: [number, number]; source?: GPUTexture}) {
       const u = U(), w = rect.w / dpr, h = rect.h / dpr;
@@ -381,13 +422,14 @@ export function createLensPasses(device: GPUDevice) {
       const Wn = Math.ceil((end(Math.min(target.width, mx + ex)) - end(Math.max(0, mx - ex))) / 64) * 64, Hn = Math.ceil((end(Math.min(target.height, my + ey)) - end(Math.max(0, my - ey))) / 64) * 64;
       const H = frame.recipe;
       u.set([field.origin[0], field.origin[1], cx, cy], 4);
-      u.set([0, 0, dpr, Math.max(0, Math.min(1, frame.provider))], 12);
+      u.set([0, 0, dpr, frame.glass ? 1 : Math.max(0, Math.min(1, frame.provider))], 12);
       const L = frame.large;
       if (L) {
-        const q = L.q;
-        u.set([Math.fround(-5 + (L.H / 19 + 5) * q), Math.fround((L.H / 1.8) * q), Math.fround(-0.2 * L.H * q), Math.PI / 2 + (-Math.PI / 12 - Math.PI / 2) * q], 16);
-        u.set([1, q, 1 - q, Math.max(0, q)], 64); u.set([L.curvature, 0, 0, 0], 68);
-      } else u.set([Math.fround(H / 19), Math.fround(H / 1.8), Math.fround(-0.2 * H), -Math.PI / 12], 16);
+        const q = L.q, a0 = L.rest?.aberration ?? -5, e0 = L.rest?.edge ?? 0;
+        u.set([Math.fround(a0 + (L.H / 19 - a0) * q), Math.fround((L.H / 1.8) * q), Math.fround(-0.2 * L.H * q), Math.PI / 2 + (-Math.PI / 12 - Math.PI / 2) * q], 16);
+        u.set([1, e0 + (1 - e0) * q, 1 - q, Math.max(0, q)], 64); u.set([L.curvature, 0, Math.max(0, (L.rest?.height ?? 0) * (1 - q)), 0], 68);
+      } else u.set([Math.fround(H * (frame.aberration ?? 1 / 19)), Math.fround(H / 1.8), Math.fround(-0.2 * H), -Math.PI / 12], 16);
+      u[69] = frame.rim ? 1 : 0;
       u.set([(dpr * ky * Wn) / Hn, (dpr * kx * Hn) / Wn, copy.width, copy.height], 20);
       u.set(columns(frame.key), 24); u.set(columns(frame.fill), 44);
       let taps: GPUTexture | undefined;

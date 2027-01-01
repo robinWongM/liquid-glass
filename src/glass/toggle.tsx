@@ -5,6 +5,8 @@ import {commit, frameLoop} from './frame';
 import {type GlassTint, tintRGBA} from './palette';
 import {pixelsURL, supercircleField} from './supercircle';
 import {lensClock, springAt, useLiquidLens, type LensLook, type LensSpec, type LensSpring} from './liquidLens';
+import {usePixelSnap} from './pixelSnap';
+import {issueHiddenWell, wellAt, wellFrom, type Well} from './toggleWell';
 
 const W = 61, H = 28, TRACK_W = 63, THUMB_W = 37, THUMB_H = 24, INSET = 2;
 const OFF = {light: [60, 60, 67], dark: [235, 235, 245]}, OFF_ALPHA = 76 / 255;
@@ -62,8 +64,9 @@ const LOOKS: Record<string, LensLook> = {
 };
 const lookOf = (scheme: 'light' | 'dark', on: boolean, tint: string) => LOOKS[on ? (tint === 'orange' ? `${scheme}/on/orange` : `${scheme}/on`) : `${scheme}/off`];
 const rubber = (r: number) => Math.sign(r) * 12 * (1 - 1 / (1 + (0.55 * Math.abs(r)) / 12));
+const DEFERRED_PAN = .09;
+const RECOGNITION_MS = 10;
 const WELL = {on: {response: 0.68, duration: 0.9994651738}, off: {response: 0.4, duration: 0.5879206905}};
-type Well = {from: number; to: number; t0: number; response: number; duration: number};
 
 /** Props of `Toggle`. */
 export type ToggleProps = {
@@ -71,7 +74,7 @@ export type ToggleProps = {
   checked?: boolean;
   /** The starting state when uncontrolled (default off). */
   defaultChecked?: boolean;
-  /** Called with the new state. */
+  /** Called with the user's requested state. This can equal checked if the owner changed it during the press. */
   onChange?: (checked: boolean) => void;
   /** The colour when on (default green). */
   tint?: GlassTint;
@@ -88,19 +91,11 @@ export function Toggle({checked, defaultChecked = false, onChange, tint = 'green
   const scheme = useGlassScheme(), dpr = useGlassDpr(), platform = useGlassPlatform();
   const [own, setOwn] = useState(defaultChecked), on = checked ?? own;
   const root = useRef<HTMLDivElement>(null);
-  const [snap, setSnap] = useState<[number, number]>([0, 0]);
-  const measure = () => {
-    const el = root.current; if (!el) return;
-    const b = el.getBoundingClientRect(), k = b.width / (el.offsetWidth || 1);
-    const to = (v: number) => (Math.floor(v * dpr + 0.5) - v * dpr) / dpr / k, p: [number, number] = [to(b.left), to(b.top)];
-    setSnap((s) => (Math.abs(p[0] - s[0]) > 1e-6 || Math.abs(p[1] - s[1]) > 1e-6 ? p : s));
-  };
-  useLayoutEffect(measure);
-  useEffect(() => { const f = requestAnimationFrame(measure); return () => cancelAnimationFrame(f); }, []);
+  const snap = usePixelSnap(root, dpr);
   const rgb = tintRGBA(tint, scheme, platform).slice(0, 3).map((c) => Math.round(c * 255));
   const clock = lensClock;
-  const m = useRef({displayed: on, touching: false, id: -1, startX: 0, startedOn: on, pending: !on, preview: on, applyNext: false, zeroOffset: 0, began: false,
-    recognized: false, timer: 0, loop: frameLoop(() => root.current),
+  const m = useRef({displayed: on, touching: false, id: -1, downAt: 0, startX: 0, startY: 0, panOffset: 0, startedOn: on, pending: !on, applyNext: false, zeroOffset: 0, began: false,
+    recognized: false, liftedAt: 0, draggedAt: 0, timer: 0, recognition: frameLoop(() => root.current), loop: frameLoop(() => root.current),
     knob: [{from: on ? ON_X : OFF_X, v0: 0, target: on ? ON_X : OFF_X, t0: 0, ...KNOB}, {from: MID_Y, v0: 0, target: MID_Y, t0: 0, ...KNOB}] as LensSpring[],
     well: null as Well | null}).current;
   const [, redraw] = useState(0);
@@ -109,17 +104,21 @@ export function Toggle({checked, defaultChecked = false, onChange, tint = 'green
     const k = m.knob[axis], p = springAt(k, t);
     m.knob[axis] = jump ? {...k, from: target, v0: p.velocity, target, t0: t} : {...k, from: p.value, v0: p.velocity, target, t0: t};
   };
-  const wellAt = (w: Well, t: number) => { const u = Math.max(0, t - w.t0), o = (2 * Math.PI) / w.response, p = 1 - (1 + o * u) * Math.exp(-o * u); return w.from + (w.to - w.from) * p; };
+  const lens = useLiquidLens(LENS, () => knobAt(clock()), dpr);
+  const hidden = (w: Well, t: number) => {
+    const staticAt = m.liftedAt + (platform.lens.toggleLiftCompletion ?? Infinity);
+    return m.touching && lens.lifted && t >= staticAt && m.draggedAt < staticAt && w.t0 < staticAt;
+  };
   const show = (v: boolean, t: number) => {
-    const to = v ? 315 : -252, from = m.well ? wellAt(m.well, t) : m.displayed ? 315 : -252;
+    const to = v ? 315 : -252, from = m.well ? wellFrom(m.well, t, hidden(m.well, t)) : m.displayed ? 315 : -252;
     m.displayed = v;
     if (from === to && !m.well) return;
     m.well = {from, to, t0: t, ...(v ? WELL.on : WELL.off)};
   };
-  const lens = useLiquidLens(LENS, () => knobAt(clock()), dpr);
   const tick = (): boolean => {
     const t = clock();
     if (m.well && t - m.well.t0 >= m.well.duration) m.well = null;
+    else if (m.well && hidden(m.well, t)) issueHiddenWell(m.well, t);
     const moving = m.knob.some((k) => { const p = springAt(k, t); return Math.abs(p.value - k.target) > 1e-3 || Math.abs(p.velocity) > 1e-2; });
     if (!moving) m.knob = m.knob.map((k) => ({...k, from: k.target, v0: 0, t0: t}));
     lens.moved();
@@ -127,51 +126,91 @@ export function Toggle({checked, defaultChecked = false, onChange, tint = 'green
     return !!moving || !!m.well;
   };
   const kick = () => m.loop.start(tick);
-  useEffect(() => () => { m.loop.stop(); clearTimeout(m.timer); }, [m]);
+  const stopWaiting = () => { clearTimeout(m.timer); m.recognition.stop(); };
+  useEffect(() => () => { m.loop.stop(); stopWaiting(); }, [m]);
   useLayoutEffect(() => {
-    if (m.touching || on === m.displayed) return;
-    const t = clock(); show(on, t); aim(0, on ? ON_X : OFF_X, t); kick();
+    if (on === m.displayed) return;
+    const t = clock(); show(on, t);
+    if (!m.touching) aim(0, on ? ON_X : OFF_X, t);
+    kick();
   }, [on]);
-  const set = (v: boolean) => { if (v === on) return; setOwn(v); onChange?.(v); };
+  const request = (v: boolean) => { setOwn(v); onChange?.(v); };
+  const set = (v: boolean) => { if (v !== on) request(v); };
 
   const local = (e: React.PointerEvent) => { const b = root.current!.getBoundingClientRect(), k = b.width / (root.current!.offsetWidth || 1); return (e.clientX - b.left) / k; };
   const anchor = (c: number, size: number) => { const o = (c - size / 2) * dpr; return (Math.sign(o) * Math.round(Math.abs(o))) / dpr + size / 2; };
   const recognize = () => {
     if (m.recognized || !m.touching) return;
+    stopWaiting();
     m.recognized = true;
     const t = clock(), k = m.knob[0], p = springAt(k, t);
     if (Math.abs(p.value - k.target) < 1e-3 && Math.abs(p.velocity) < 1e-2) aim(0, anchor(p.value, LENS.lifted[0]), t, true);
     aim(1, anchor(MID_Y, LENS.lifted[1]), t);
+    if (!lens.lifted) m.liftedAt = t;
     lens.press(); kick();
   };
   const down = (e: React.PointerEvent) => {
     if (disabled || m.touching) return;
-    Object.assign(m, {touching: true, id: e.pointerId, startX: local(e), startedOn: m.displayed, pending: !m.displayed, preview: m.displayed, applyNext: false, zeroOffset: 0, began: false, recognized: false});
+    Object.assign(m, {touching: true, id: e.pointerId, downAt: clock(), startX: local(e), startY: e.clientY, panOffset: 0, startedOn: m.displayed, pending: !m.displayed, applyNext: false, zeroOffset: 0, began: false, recognized: false});
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    m.timer = window.setTimeout(recognize, 10);
+    m.timer = window.setTimeout(recognize, RECOGNITION_MS);
+    if (e.pointerType === 'touch') m.recognition.start(() => {
+      if (clock() < m.downAt + RECOGNITION_MS / 1000) return true;
+      recognize();
+      return false;
+    });
   };
   const move = (e: React.PointerEvent) => {
     if (!m.touching || e.pointerId !== m.id) return;
     const t = clock();
-    if (m.applyNext) { m.applyNext = false; show(m.pending, t); }
-    const dx = local(e) - m.startX;
-    if (!m.began) m.began = dx !== 0;
-    else { const delta = dx - m.zeroOffset; if ((m.preview ? -delta : delta) > 25) { m.preview = !m.preview; m.pending = m.preview; m.zeroOffset = dx; m.applyNext = true; } }
+    const keepAim = m.applyNext && m.pending === m.displayed;
+    if (m.applyNext) {
+      m.applyNext = false;
+      if (m.pending !== m.displayed) show(m.pending, t);
+    }
+    const deferred = e.pointerType === 'touch' && t - m.downAt < DEFERRED_PAN;
+    const movement = local(e) - m.startX;
+    if (deferred) m.panOffset = movement;
+    const dx = deferred ? movement : movement - m.panOffset;
+    if (!m.began) {
+      m.began = dx !== 0 || e.clientY !== m.startY;
+    } else if (!deferred) {
+      const delta = dx - m.zeroOffset;
+      if ((m.displayed ? -delta : delta) > 25) {
+        m.pending = !m.displayed;
+        m.zeroOffset = dx;
+        m.applyNext = true;
+      }
+    }
+    if (keepAim) return;
+    m.draggedAt = t;
     const raw = (m.startedOn ? ON_X : OFF_X) + dx, c = Math.max(OFF_X, Math.min(ON_X, raw));
-    aim(0, c + rubber(raw - c), t); kick();
+    aim(0, anchor(c + rubber(raw - c), LENS.lifted[0]), t); kick();
   };
   const up = (e: React.PointerEvent) => {
     if (!m.touching || e.pointerId !== m.id) return;
-    clearTimeout(m.timer); recognize();
-    m.touching = false;
+    stopWaiting();
+    if (e.pointerType === 'touch' && e.type === 'pointerup' && !m.recognized) {
+      m.touching = false;
+      if (m.began) {
+        const t = clock();
+        if (on !== m.displayed) show(on, t);
+        aim(0, on ? ON_X : OFF_X, t); kick();
+      }
+      return;
+    }
+    recognize();
     const t = clock(), v = e.type === 'pointercancel' ? on : m.pending;
     const settled = checked ?? v;
-    show(settled, t); aim(0, settled ? ON_X : OFF_X, t); aim(1, MID_Y, t);
+    show(settled, t);
+    m.touching = false;
+    aim(0, settled ? ON_X : OFF_X, t); aim(1, MID_Y, t);
     lens.release(); kick();
-    set(v);
+    if (e.type !== 'pointercancel' && v !== m.startedOn) request(v);
   };
 
-  const [kx, ky] = knobAt(clock()), w = m.well, base = trackImage(!w && m.displayed ? 1 : 0, rgb, scheme, dpr), thumb = thumbImage(dpr), clip = clipMask(dpr);
+  const now = clock(), [kx, ky] = knobAt(now), w = m.well && !hidden(m.well, now) ? m.well : null;
+  const base = trackImage(!w && m.displayed ? 1 : 0, rgb, scheme, dpr), thumb = thumbImage(dpr), clip = clipMask(dpr);
   const strip = w ? wellAt(w, clock()) - 315 : 0, colour = `rgb(${rgb.join(' ')})`;
 
   return (

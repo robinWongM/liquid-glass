@@ -1,4 +1,5 @@
 import type {CSSProperties} from 'react';
+import {symbol, type IconProps} from './symbol';
 import home from '@material-symbols/svg-400/rounded/home-fill.svg?raw';
 import grid from '@material-symbols/svg-400/rounded/grid_view-fill.svg?raw';
 import tower from '@material-symbols/svg-400/rounded/cell_tower-fill.svg?raw';
@@ -54,15 +55,6 @@ import chevronLeft from '@material-symbols/svg-400/rounded/chevron_left.svg?raw'
 import chevronRight from '@material-symbols/svg-400/rounded/chevron_right.svg?raw';
 import codeSvg from '@material-symbols/svg-400/rounded/code.svg?raw';
 import tocSvg from '@material-symbols/svg-400/rounded/toc.svg?raw';
-
-type IconProps = {size?: number; color?: string; style?: CSSProperties};
-const pathOf = (svg: string) => svg.match(/ d="([^"]+)"/)![1];
-const symbol = (svg: string, initial: number, tint?: string) => {
-  const d = pathOf(svg);
-  return ({size = initial, color = tint, style}: IconProps) => (
-    <svg width={size} height={size} viewBox="0 -960 960 960" aria-hidden="true" style={{display: 'block', ...style}}><path d={d} fill={color ?? 'currentColor'} /></svg>
-  );
-};
 
 export const House = symbol(home, 32);
 export const Grid = symbol(grid, 30);

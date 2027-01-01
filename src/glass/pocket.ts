@@ -11,9 +11,15 @@ export interface PocketState { replay: boolean }
 export function pocketLumaStyle(trait: 'light' | 'dark', glass: 'light' | 'dark', luma: number, state: PocketState, velocity = 0, reference: number = trait === 'light' ? 1 : 0, p: Platform = IOS26_5) {
   let replay = state.replay;
   if (replay || velocity < p.pocket.velocityGate) {
-    const C = reference, {light, dark} = p.pocket.latch;
-    if (trait === 'light') { if (replay && luma < light.off * C) replay = false; else if (!replay && luma > light.on * C) replay = true; }
-    else { if (replay && luma > C + dark.off * (1 - C)) replay = false; else if (!replay && luma < C + dark.on * (1 - C)) replay = true; }
+    const f = Math.fround, C = f(reference), L = f(luma);
+    const {on, off} = p.pocket.latch[trait], k = f(replay ? off : on);
+    if (trait === 'light') {
+      const threshold = f(k * C);
+      replay = replay ? L >= threshold : L > threshold;
+    } else {
+      const threshold = f(C + f(k * f(1 - C)));
+      replay = replay ? L <= threshold : L < threshold;
+    }
   }
   state.replay = replay;
   return {replay, ...styleAlphas(trait, glass, replay, p)};
@@ -36,7 +42,9 @@ export function pocketLuminance(glass: 'light' | 'dark', luma: number, darkening
 
 export function pocketOf(el: HTMLElement): {host: HTMLElement; edge: 'top' | 'bottom'; hardBottom?: number} | null {
   if (el.closest('[data-lg-pocket-leave]')) return null;
-  const bars = el.closest<HTMLElement>('[data-lg-bars]');
+  const column = el.closest<HTMLElement>('[data-lg-bars-in]');
+  const bars = column ? column.parentElement!.querySelector<HTMLElement>(`:scope > [data-lg-split-column="${column.dataset.lgBarsIn}"]`)?.querySelector<HTMLElement>('[data-lg-bars-depth]:not([inert])') ?? null
+    : el.closest<HTMLElement>('[data-lg-bars]');
   let host: HTMLElement | null = null;
   if (bars) host = bars.dataset.lgBars ? document.querySelector<HTMLElement>(`[data-lg-pocket-id="${CSS.escape(bars.dataset.lgBars)}"]`) : null;
   else {

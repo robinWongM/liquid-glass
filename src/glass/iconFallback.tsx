@@ -8,12 +8,13 @@ import check from '@material-symbols/svg-400/rounded/check.svg?raw';
 import sidebar from '@material-symbols/svg-400/rounded/dock_to_right.svg?raw';
 import toolbar from '@material-symbols/svg-400/rounded/toolbar.svg?raw';
 import down from '@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw';
+import more from '@material-symbols/svg-400/rounded/more_horiz.svg?raw';
 
 type Box = [number, number, number, number];
 const M: Record<string, [string, Box]> = {
   back: [back, [280, -863.5, 414.5, 766.5]], forward: [forward, [264.5, -865, 414.5, 766.5]], search: [search, [120, -841, 707, 707]],
   close: [close, [219, -741, 522, 522]], cancel: [cancel, [80, -880, 800, 800]], check: [check, [166.5, -704, 626.5, 446]],
-  sidebar: [sidebar, [120, -840, 720, 720]], toolbar: [toolbar, [120, -840, 720, 720]], down: [down, [252.5, -615, 454.5, 259]],
+  sidebar: [sidebar, [120, -840, 720, 720]], toolbar: [toolbar, [120, -840, 720, 720]], down: [down, [252.5, -615, 454.5, 259]], more: [more, [160, -528, 640, 96]],
 };
 const pathOf = (svg: string) => svg.match(/ d="([^"]+)"/)![1];
 export function MaterialInk({glyph, to, fill = 'currentColor'}: {glyph: keyof typeof M; to: Box; fill?: string}) {
@@ -26,10 +27,13 @@ const GLYPHS: Record<string, [number, number, keyof typeof M, number, number, nu
   'chevron.backward|17|back': [16.333, 23, 'back', 11, 18.667, -1.333],
   'chevron.right|17|menuchevron': [9.333, 12.667, 'forward', 6, 10.333, .667],
   'magnifyingglass|17|': [20.333, 18.667, 'search', 16.333, 16.333],
+  'magnifyingglass|17|field': [20.667, 19.333, 'search', 16.667, 16.667],
   'magnifyingglass|17|bar': [25.667, 25.333, 'search', 21, 21],
   'magnifyingglass|18|tab': [27.667, 26.667, 'search', 22.333, 22.333],
+  'magnifyingglass|18|tabsearch': [28, 26.667, 'search', 22.667, 22.667],
   'xmark|17|bar': [23, 21.333, 'close', 17, 17],
   'xmark.circle.fill|17|': [19.667, 19, 'cancel', 17, 17],
+  'xmark.circle.fill|17|field': [20, 20, 'cancel', 17, 17],
   'checkmark|17|menucheck': [13.333, 12.333, 'check', 10.333, 10],
   'checkmark|15|menucheck': [12.5, 11, 'check', 9.5, 9],
   'checkmark|17|': [18.333, 16.333, 'check', 14.333, 14.333],
@@ -38,6 +42,7 @@ const GLYPHS: Record<string, [number, number, keyof typeof M, number, number, nu
   'sidebar.left|17|tabbar': [24, 18.5, 'sidebar', 15.5, 15.5],
   'tabbar|17|sidebar': [30.5, 24, 'toolbar', 20, 20],
   'chevron.down|17|sidebar': [14, 10.5, 'down', 12, 7],
+  'ellipsis|17|barmore': [24, 8.333, 'more', 20, 4.333],
 };
 export function fallbackInk(name: string, size: number, variant?: string): Box {
   const [w, h, , iw, ih, dx = 0] = GLYPHS[`${name}|${size}|${variant ?? ''}`];

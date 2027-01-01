@@ -30,6 +30,10 @@ function lensInputs(inputs: Inputs, {scheme, lens}: VariantContext): Inputs {
 /** iOS 26.5's glass, Liquid Glass set to Clear: the default platform. */
 export const IOS26_5: Platform = {
   build: '23F77',
+  tabPages: {
+    phone: {inset: 0.0033499999, outgoing: {mesh: 0.2}, incoming: {delay: 50, opacity: 2 / 15, meshDelay: 67, mesh: 0.4}},
+    pad: {inset: 0.0033499999, outgoing: {mesh: 0.3}, incoming: {delay: 75, opacity: 0.2, meshDelay: 100, mesh: 0.6}},
+  },
   recipe: {
     shadow: {
       offset: [0, 8], amount: {times: 0.625, max: 75}, height: {times: 0.4}, distanceOffset: 0, blurRadius: 40, radius: 24,
@@ -126,6 +130,10 @@ export const IOS26_5: Platform = {
       gray: {light: [142, 142, 147], dark: [142, 142, 147]},
     },
     colourVibrancy: {diagonal: 0.5, shift: {light: -0.5, dark: 0}},
+    tabSelection: {
+      light: [1.185, -0.05, -0.005, 0, -0.2, -0.015, 1.15, -0.005, 0, -0.2, -0.015, -0.05, 1.195, 0, -0.2, 0, 0, 0, 1, 0],
+      dark: [1.082, -0.113, -0.011, 0, 0.135, -0.034, 1.003, -0.011, 0, 0.135, -0.034, -0.113, 1.105, 0, 0.135, 0, 0, 0, 1, 0],
+    },
     vibrancy: {
       'menu-highlight': {
         light: [1.1776419878005981, -0.1426014006137848, -0.02704049088060856, 0, -0.08399999141693115, -0.07218798995018005, 1.1079829931259155, -0.027795499190688133, 0, -0.08399999141693115,
@@ -136,6 +144,10 @@ export const IOS26_5: Platform = {
       'tab-label': {
         light: [0.8087, -0.6438, -0.0649, 0, 0, -0.1913, 0.3563, -0.065, 0, 0, -0.1914, -0.6436, 0.935, 0, 0, 0, 0, 0, 1, 0],
         dark: [0.798, -0.6795, -0.0685, 0, 0.95, -0.202, 0.3206, -0.0686, 0, 0.95, -0.202, -0.6794, 0.9314, 0, 0.95, 0, 0, 0, 1, 0],
+      },
+      'tab-prompt': {
+        light: [1.5519, -0.8805, -0.17, 0, 0.0443, -0.4478, 1.1204, -0.1712, 0, 0.0442, -0.449, -0.8787, 1.8292, 0, 0.0443, 0, 0, 0, 1, 0],
+        dark: [1.1735, -0.6417, -0.1238, 0, 0.556, -0.3263, 0.859, -0.1247, 0, 0.556, -0.3272, -0.6403, 1.3755, 0, 0.556, 0, 0, 0, 1, 0],
       },
       'alert-preferred': {
         light: [.5, 0, 0, 0, -.5, 0, .5, 0, 0, .0333, 0, 0, .5, 0, .5, 0, 0, 0, 1, 0],
@@ -185,15 +197,17 @@ export const IOS26_5: Platform = {
       dark: [1.2874000072479248, -0.7152999639511108, -0.07209999859333038, 0, 0.75, -0.2125999927520752, 0.7847999930381775, -0.0722000002861023, 0, 0.75, -0.2126999944448471, -0.7150999903678894, 1.427799940109253, 0, 0.75, 0, 0, 0, 1, 0],
 },
     inner: {opacity: 0.12, radius: 3, offset: 7}, restShadow: {opacity: 0.14, radius: 5, offset: 1}, blur: 6, curvature: {lifted: 0.8, rest: 0.7},
+    aberration: 1 / 19, contentLens: {height: 0.2, amount: -0.25, wrapper: -17.5},
   },
   pocket: {
     levels: 32, velocityGate: 0.15,
     latch: {light: {off: 0.7, on: 0.9}, dark: {off: 0.3, on: 0.1}},
     alphas: {light: {replay: {darkening: 0, lightening: 0.85}, plain: {darkening: 0.25, lightening: 0}},
-      dark: {replay: {darkening: 0.85, lightening: 0}, plain: {darkening: 0.6, lightening: 0}, plainUnderLightGlass: {darkening: 0.1, lightening: 0}}, hard: 0.9},
+      dark: {replay: {darkening: 0.85, lightening: 0}, plain: {darkening: 0.6, lightening: 0}, plainUnderLightGlass: {darkening: 0.3, lightening: 0}}, hard: 0.9},
     luminance: {lightFloor: 0.75, darkCeiling: 0.4},
     springs: {alpha: 0.6, visibility: 0.2, floatingDelay: 26},
     interval: 250,
+    captureScale: 0.5,
   },
 };
 

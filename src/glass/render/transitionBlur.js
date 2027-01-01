@@ -18,12 +18,26 @@ function transitionBlurKernel(variance,capability=E.capability){
  for(let k=0;k<=last;k++){const p=kept[k];weights.push(f32(p?p.w+(k===0?dropped:0):0));offsets.push(f32(p?p.o:0));}
  return {taps:4*last+3,weights,offsets};
 }
-export function transitionBlurPlan(radius,scale){
+export function transitionBlurPlan(radius,scale,normalizeEdges=false){
  if(!(radius>0)||!(scale>0))return null;
  const sigma=f32(radius*scale),physical=f32(sigma*sigma),downsample=transitionBlurDownsampleForVariance(physical);
  const s=downsample===1?0:E.compensation[downsample];
  const variance=Math.max(downsample===1?physical:(physical-s*s)/(downsample*downsample),1e-6);
- return {sigma,downsample,variance,...transitionBlurKernel(variance)};
+ const plan={sigma,downsample,variance,...transitionBlurKernel(variance)};
+ return normalizeEdges && downsample===1 ? {...plan,normalizeEdges:true} : plan;
+}
+
+export function tabSelectionPlan(rect,dpr,backdrop,redraw=false){
+ const step=4,plan=transitionBlurPlan(backdrop.blur,dpr/step);
+ if(!plan||plan.downsample!==1)return null;
+ const axis=(origin,extent)=>{
+  const start=Math.max(0,Math.floor(origin/step)*step),end=(origin+extent-start)/step;
+  return {start,end:start+(Math.ceil(end)+(plan.taps>>1))*step,refresh:Math.max(0,Math.ceil(end+.5))};
+ };
+ return {...plan,downsample:step,capture:{
+  x:axis(rect.x,rect.w),y:axis(rect.y,rect.h),owner:backdrop,matrix:backdrop.matrix,redraw,
+  geometry:[rect.x,rect.y,rect.w,rect.h,dpr],
+ }};
 }
 
 const WGSL= `
@@ -43,6 +57,7 @@ fn lin(uv:vec2f)->vec4f {return textureSampleLevel(image,linearSampler,clamp(uv,
 @fragment fn gaussian(v:V)->@location(0) vec4f {
  let c=v.position.xy*u.size.zw/u.size.xy;let step=u.axis.xy/u.size.xy;var sum=vec4f(0);
  for(var i=0;i<8;i++){let w=u.weights[i/4][i%4];if(w==0){continue;}let o=u.offsets[i/4][i%4];sum+=w*(lin(c-step*o)+lin(c+step*o));}
+ if(u.axis.z>0.5){return sum/max(sum.a,0.001);}
  return sum;
 }`;
 
@@ -56,20 +71,32 @@ export function createCATransitionBlur(device,format='bgra8unorm'){
   let entry=entries.get(id);if(!entry){entry={buffers:[0,1,2,3].map(()=>device.createBuffer({size:112,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}))};entries.set(id,entry);}
   const full=[source.width,source.height],ds=plan.downsample,reduced=valid.map(n=>Math.ceil(n/ds));
   const weights=[...plan.weights,...Array(8).fill(0)].slice(0,8),offsets=[...plan.offsets,...Array(8).fill(0)].slice(0,8);
-  const draw=(index,pipelineName,input,inputValid,target,perPixel,axis=[0,0])=>{
+  const draw=(index,pipelineName,input,inputValid,target,perPixel,axis=[0,0],update=null)=>{
    const size=[input.width,input.height];
-   device.queue.writeBuffer(entry.buffers[index],0,new Float32Array([...size,...perPixel,.5/size[0],.5/size[1],(inputValid[0]-.5)/size[0],(inputValid[1]-.5)/size[1],...axis,0,0,...weights,...offsets]));
+   const divide=plan.normalizeEdges && axis[1]===1 ? 1 : 0;
+   device.queue.writeBuffer(entry.buffers[index],0,new Float32Array([...size,...perPixel,.5/size[0],.5/size[1],(inputValid[0]-.5)/size[0],(inputValid[1]-.5)/size[1],...axis,divide,0,...weights,...offsets]));
    const p=pipes[pipelineName];
-   const pass=encoder.beginRenderPass({label:`transition blur ${pipelineName}`,colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0]}]});
+   const pass=encoder.beginRenderPass({label:`transition blur ${pipelineName}`,colorAttachments:[{view:target.createView(),loadOp:update?'load':'clear',storeOp:'store',clearValue:[0,0,0,0]}]});
+   if(update)pass.setScissorRect(0,0,Math.min(update.x.refresh,target.width),Math.min(update.y.refresh,target.height));
    pass.setPipeline(p);pass.setBindGroup(0,device.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:entry.buffers[index]}},{binding:1,resource:input.createView()},{binding:2,resource:sampler}]}));pass.draw(3);pass.end();
   };
   let input=source,inputValid=valid;
-  if(ds>1){const down=texture(entry,'down',reduced);draw(0,ds===4?'downsample4':'downsample2',source,valid,down,[ds,ds]);input=down;inputValid=reduced;}
+  const prior=entry.capture,capture=plan.capture;
+  entry.capture=capture;
+  if(ds>1){
+   const old=entry.down,down=texture(entry,'down',reduced);
+   const same=capture&&prior&&down===old&&capture.owner===prior.owner&&capture.geometry.every((v,i)=>v===prior.geometry[i]);
+   entry.changedPalette=same&&(entry.changedPalette||capture.matrix!==prior.matrix);
+   const reuse=same&&!entry.changedPalette&&!capture.redraw;
+   draw(0,ds===4?'downsample4':'downsample2',source,valid,down,[ds,ds],undefined,reuse?capture:null);
+   input=down;inputValid=reduced;
+  }
   const horizontal=texture(entry,'horizontal',ds>1?reduced:full);
   draw(1,'gaussian',input,inputValid,horizontal,[1,1],[1,0]);
   if(ds===1){const output=texture(entry,'output',full);draw(2,'gaussian',horizontal,valid,output,[1,1],[0,1]);return {texture:output,plan};}
   const vertical=texture(entry,'vertical',reduced);
   draw(2,'gaussian',horizontal,reduced,vertical,[1,1],[0,1]);
+  if(capture)return {texture:vertical,plan};
   const output=texture(entry,'output',full);
   draw(3,'reconstruct',vertical,reduced,output,[1/ds,1/ds]);
   return {texture:output,plan};

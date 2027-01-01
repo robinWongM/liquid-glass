@@ -12,7 +12,7 @@ html, body, #root { margin: 0; height: 100%; overflow: hidden; background: var(-
 body { font: 17px / 1.47 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
 a { color: var(--site-link); text-decoration: none; }
 
-.site-unsupported { box-sizing: border-box; min-height: 100vh; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 12px;
+.site-unsupported { box-sizing: border-box; height: 100%; overflow: auto; display: flex; flex-direction: column; justify-content: safe center; align-items: center; gap: 12px;
   padding: 32px; text-align: center; background: #f2f2f7; color: #000; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
 .site-unsupported h1 { margin: 0; font-size: 28px; line-height: 34px; font-weight: 700; letter-spacing: -.01em; }
 .site-unsupported p { margin: 0; max-width: 32em; font-size: 17px; line-height: 22px; color: rgba(60, 60, 67, .6); }

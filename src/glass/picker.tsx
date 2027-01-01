@@ -1,10 +1,11 @@
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode} from 'react';
 import {RadioGroup} from '@base-ui/react/radio-group';
 import {Radio} from '@base-ui/react/radio';
-import {GlassLayer, useGlassDpr, useGlassScheme, useLayoutChanged, useTouchAction} from './react';
+import {GlassLayer, useGlassDpr, useGlassPlatform, useGlassScheme, useTouchAction} from './react';
 import {commit, frameLoop} from './frame';
 import {pixelsURL, supercircleField} from './supercircle';
 import {lensClock, springAt, useLiquidLens, type LensSpec, type LensSpring} from './liquidLens';
+import {usePixelSnap} from './pixelSnap';
 
 const H = 32, FRAME_H = 31, PAD = 9, INSET = 2, LENS_H = H - 2 * INSET, FONT = 13;
 const FILL = {light: 0.12, dark: 0.24}, FILL_RGB = [118, 118, 128];
@@ -22,13 +23,31 @@ const CAP_PATH: [number, ...number[]][] = [
 ];
 const CAP_W = 52, CAP_H = 33;
 
-function capCoverage(dpr: number): {cov: Float32Array; w: number; h: number} {
+function capCoverage(dpr: number, circular: boolean): {cov: Float32Array; w: number; h: number} {
   const poly: number[][] = []; let cur = [0, 0];
-  for (const [t, ...v] of CAP_PATH) {
+  const radius = CAP_H / 2, tangent = (4 / 3) * (Math.SQRT2 - 1) * radius, right = CAP_W - radius;
+  const path = circular ? [
+    [0, radius, 0], [1, right, 0], [3, right + tangent, 0, CAP_W, radius - tangent, CAP_W, radius],
+    [3, CAP_W, radius + tangent, right + tangent, CAP_H, right, CAP_H], [1, radius, CAP_H],
+    [3, radius - tangent, CAP_H, 0, radius + tangent, 0, radius], [3, 0, radius - tangent, radius - tangent, 0, radius, 0],
+  ] : CAP_PATH;
+  const tolerance = 0.6 * 0.2 * (4 / 3) / dpr;
+  const half = (a: number[], b: number[]) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const cubic = (a: number[], b: number[], c: number[], d: number[]) => {
+    if (Math.max(Math.abs(a[0] - 2 * b[0] + c[0]), Math.abs(a[1] - 2 * b[1] + c[1]),
+      Math.abs(b[0] - 2 * c[0] + d[0]), Math.abs(b[1] - 2 * c[1] + d[1])) <= tolerance) {
+      poly.push(d);
+      return;
+    }
+    const p = half(a, b), q = half(b, c), r = half(c, d), u = half(p, q), v = half(q, r), m = half(u, v);
+    cubic(a, p, u, m);
+    cubic(m, v, r, d);
+  };
+  for (const [t, ...v] of path) {
     if (t !== 3) { cur = [v[0], v[1]]; poly.push(cur); continue; }
-    const [b0, b1, c0, c1, d0, d1] = v, a = cur;
-    for (let i = 1; i <= 48; i++) { const s = i / 48, u = 1 - s; poly.push([u * u * u * a[0] + 3 * u * u * s * b0 + 3 * u * s * s * c0 + s * s * s * d0, u * u * u * a[1] + 3 * u * u * s * b1 + 3 * u * s * s * c1 + s * s * s * d1]); }
-    cur = [d0, d1];
+    const end = v.slice(4);
+    cubic(cur, v.slice(0, 2), v.slice(2, 4), end);
+    cur = end;
   }
   const w = Math.round(CAP_W * dpr), h = Math.round(CAP_H * dpr), S = 16, cov = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let j = 0; j < S; j++) {
@@ -48,10 +67,11 @@ function capCoverage(dpr: number): {cov: Float32Array; w: number; h: number} {
 
 const REST = {light: [255, 255, 255, 1], dark: [235, 235, 245, 0.3]};
 const rests = new Map<string, {url: string; w: number; h: number}>();
-function restOf(W: number, scheme: 'light' | 'dark', dpr: number) {
-  const key = `${W} ${scheme} ${dpr}`, known = rests.get(key); if (known) return known;
+function restOf(W: number, scheme: 'light' | 'dark', dpr: number, ox: number, oy: number) {
+  const key = `${W} ${scheme} ${dpr} ${ox} ${oy}`, known = rests.get(key); if (known) return known;
   const whole = (n: number) => (Number.isInteger(dpr) ? Math.ceil(n / dpr) * dpr : n);
-  const iw = whole(Math.ceil(W * dpr) + 2), ih = whole(Math.ceil(LENS_H * dpr) + 2), m = supercircleField(iw, ih, 1, 1, W * dpr, LENS_H * dpr, (LENS_H / 2) * dpr), c = REST[scheme];
+  const iw = whole(Math.ceil(W * dpr) + 2), ih = whole(Math.ceil(LENS_H * dpr) + 2);
+  const m = supercircleField(iw, ih, 1, 1, W * dpr, LENS_H * dpr, (LENS_H / 2) * dpr, ox, oy, true), c = REST[scheme];
   const px = new Uint8ClampedArray(iw * ih * 4);
   for (let i = 0; i < m.length; i++) { px[4 * i] = c[0]; px[4 * i + 1] = c[1]; px[4 * i + 2] = c[2]; px[4 * i + 3] = Math.round(m[i] * c[3] * 255); }
   const out = {url: pixelsURL(px, iw, ih), w: iw / dpr, h: ih / dpr}; rests.set(key, out); if (rests.size > 32) rests.delete(rests.keys().next().value!);
@@ -61,23 +81,33 @@ function restOf(W: number, scheme: 'light' | 'dark', dpr: number) {
 const tracks = new Map<string, string>();
 function trackURL(widths: number[], scheme: 'light' | 'dark', dpr: number): string {
   const key = `${widths} ${scheme} ${dpr}`, known = tracks.get(key); if (known) return known;
-  const {cov, w: cw, h: ch} = capCoverage(dpr), a = FILL[scheme];
+  const inset = (w: number) => Math.max(H / 2, Math.min(Math.ceil(H / 2 * 1.528665), w / 2));
+  const circular = (w: number) => 2 * inset(w) + 1 <= H * 1.528665;
+  const left = circular(widths[0]), right = circular(widths[widths.length - 1]);
+  const {cov: start, w: cw, h: ch} = capCoverage(dpr, left), a = FILL[scheme];
+  const end = left === right ? start : capCoverage(dpr, right).cov;
   const P = FILL_RGB.map((c) => (cov: number) => Math.round(cov * c * a) / 255), alpha = (c: number) => Math.round(c * a * 255) / 255;
-  const half = cw / 2, oh = Math.round(H * dpr), cap = (ch - 2) / 2, scale = Math.min(1, oh / (2 * cap));
-  const rowOf = (j: number) => { const y = j + 0.5; return (y < oh / 2 ? y / scale : ch - (oh - y) / scale) - 0.5; };
+  const half = cw / 2, oh = Math.round(H * dpr);
   const total = widths.reduce((s, v) => s + Math.round(v * dpr), 0), px = new Uint8ClampedArray(total * oh * 4);
+  const mw = Math.min(total, cw + ((total - cw) & 1));
+  const mask = supercircleField(mw, oh, 0, 0, mw, oh, oh / 2);
   let x0 = 0;
   widths.forEach((wPt, k) => {
     const sw = Math.round(wPt * dpr), first = k === 0, last = k === widths.length - 1;
+    const side = inset(wPt), cropped = Math.ceil((side + 1) * dpr) / dpr;
+    const tile = cropped - side > 1 && wPt !== cropped;
+    const scale = tile ? 1 : Math.min(1, oh / (H * dpr + 1));
+    const rowOf = (j: number) => { const y = j + 0.5; return (y < oh / 2 ? y / scale : ch - (oh - y) / scale) - 0.5; };
     for (let x = 0; x < sw; x++) {
       const col = first && x < half ? x : last && sw - 1 - x < half ? cw - (sw - x) : -1;
+      const cov = first && x < half ? start : end, clipX = first && x < half ? x : mw - (sw - x);
       for (let j = 0; j < oh; j++) {
         const r = Math.min(ch - 1, Math.max(0, rowOf(j))), r0 = Math.floor(r), r1 = Math.min(ch - 1, r0 + 1), f = r - r0;
         const c0 = col < 0 ? 1 : cov[r0 * cw + col], c1 = col < 0 ? 1 : cov[r1 * cw + col];
         const al = alpha(c0) * (1 - f) + alpha(c1) * f, i = 4 * (j * total + x0 + x);
         if (al <= 0) continue;
         for (let c = 0; c < 3; c++) px[i + c] = Math.round(((P[c](c0) * (1 - f) + P[c](c1) * f) / al) * 255);
-        px[i + 3] = Math.round(al * 255);
+        px[i + 3] = Math.round(al * (col < 0 ? 1 : mask[j * mw + clipX]) * 255);
       }
     }
     x0 += sw;
@@ -126,39 +156,43 @@ export function Picker<T>(props: PickerProps<T>) {
   }} />;
 }
 
+const layoutWidth = (el: HTMLElement | null | undefined) => (el ? parseFloat(getComputedStyle(el).width) || 0 : 0);
+
 function PickerSegments<T>({options, selection: value, onChange, width, disabled = false, style, className, 'aria-label': label, name}: PickerProps<T>) {
   const touch = useTouchAction();
-  const scheme = useGlassScheme() as 'light' | 'dark', dpr = useGlassDpr();
+  const scheme = useGlassScheme() as 'light' | 'dark', dpr = useGlassDpr(), platform = useGlassPlatform();
   const index = Math.max(0, options.findIndex((o) => Object.is(o.value, value)));
   const root = useRef<HTMLDivElement>(null), measurers = useRef<HTMLDivElement>(null), labels = useRef<(HTMLSpanElement | null)[]>([]);
   const [texts, setTexts] = useState<[number, number][]>([]);
   const [shown, setShown] = useState<number[]>([]);
-  const [snap, setSnap] = useState<[number, number]>([0, 0]);
+  const [origin, setOrigin] = useState<[number, number]>([0, 0]);
+  const snap = usePixelSnap(root, dpr, (b) => {
+    const x = Math.round(b.left * dpr) & 1, y = Math.round(b.top * dpr) & 1;
+    setOrigin((s) => s[0] === x && s[1] === y ? s : [x, y]);
+  });
   const measure = () => {
     const el = root.current, pr = measurers.current; if (!el || !pr) return;
-    const b = el.getBoundingClientRect(), k = b.width / (el.offsetWidth || 1);
-    if (!(k > 0)) return;
-    const to = (v: number) => (Math.floor(v * dpr + 0.5) - v * dpr) / dpr / k, p: [number, number] = [to(b.left), to(b.top)];
-    setSnap((s) => (Math.abs(p[0] - s[0]) > 1e-6 || Math.abs(p[1] - s[1]) > 1e-6 ? p : s));
-    const spans = [...pr.children] as HTMLElement[], t = options.map((_, i) => [spans[2 * i].getBoundingClientRect().width / k, spans[2 * i + 1].getBoundingClientRect().width / k] as [number, number]);
+    if (!el.offsetWidth) return;
+    const spans = [...pr.children] as HTMLElement[], t = options.map((_, i) => [layoutWidth(spans[2 * i]), layoutWidth(spans[2 * i + 1])] as [number, number]);
     setTexts((s) => (s.length === t.length && s.every((v, i) => Math.abs(v[0] - t[i][0]) + Math.abs(v[1] - t[i][1]) < 1e-3) ? s : t));
-    const f = options.map((_, i) => (labels.current[i]?.getBoundingClientRect().width ?? 0) / k);
+    const f = options.map((_, i) => layoutWidth(labels.current[i]));
     setShown((s) => (s.length === f.length && s.every((v, i) => Math.abs(v - f[i]) < 1e-3) ? s : f));
   };
   useLayoutEffect(measure);
-  const changed = useLayoutChanged();
-  useLayoutEffect(() => { changed(); }, [snap[0], snap[1], shown.join(), texts.join()]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { const f = requestAnimationFrame(measure); document.fonts?.ready.then(measure); return () => cancelAnimationFrame(f); }, []);
 
   const n = options.length, fit = Math.max(...options.map((_, i) => Math.ceil(Math.max(...(texts[i] ?? [0, 0])) - 1e-6) + 2 * PAD), 16);
   const each = width !== undefined ? Math.floor(width / n) : fit, widths = options.map((_, i) => (i === n - 1 && width !== undefined ? width - each * (n - 1) : each));
   const xs = widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), W = xs[n - 1] + widths[n - 1];
-  const track = trackURL(widths, scheme, dpr), rest = restOf(widths[index] - 2 * INSET, scheme, dpr);
+  const track = trackURL(widths, scheme, dpr);
+  const phase = (pt: number, origin: number) => (origin + Math.round(pt * dpr) - 1) & 1;
+  const rest = restOf(widths[index] - 2 * INSET, scheme, dpr, phase(xs[index] + INSET, origin[0]), phase(INSET, origin[1]));
   const choose = (i: number) => { const o = options[i]; if (o && !disabled && !o.disabled && !Object.is(o.value, value)) onChange?.(o.value); };
   const centre = (i: number) => xs[i] + widths[i] / 2;
 
   const [, redraw] = useState(0);
-  const g = useRef({x: null as LensSpring | null, tracking: false, id: -1, origin: -1, selectedOrigin: false, highlighted: -1, offset: 0, lastX: 0, loop: frameLoop(() => root.current)}).current;
+  const g = useRef({x: null as LensSpring | null, tracking: false, id: -1, origin: -1, selectedOrigin: false, highlighted: -1, inside: false,
+    offset: 0, lastX: 0, delayed: undefined as number | undefined, stopHold: undefined as undefined | (() => void), loop: frameLoop(() => root.current)}).current;
   const clock = lensClock;
   const xAt = (t: number) => (g.x ? springAt(g.x, t).value : centre(index));
   const aim = (target: number, cfg: {response: number; damping: number}, t: number) => {
@@ -176,47 +210,86 @@ function PickerSegments<T>({options, selection: value, onChange, width, disabled
     return moving;
   };
   const kick = () => g.loop.start(tick);
-  useEffect(() => () => g.loop.stop(), []);
+  useEffect(() => () => { clearTimeout(g.delayed); g.stopHold?.(); g.loop.stop(); }, [g]);
   const shownIndex = useRef(index);
   useEffect(() => { if (shownIndex.current !== index) { shownIndex.current = index; if (!g.tracking) { aim(centre(index), SETTLE, clock()); kick(); } } });
 
-  const local = (e: React.PointerEvent) => { const r = root.current!.getBoundingClientRect(), k = r.width / (root.current!.offsetWidth || 1); return [(e.clientX - r.left) / k, (e.clientY - r.top) / k]; };
-  const segmentAt = (x: number, y: number, nearest: boolean, anywhere = false) => {
-    if (!nearest && (x < 0 || x >= W || y < 0 || y >= H)) return -1;
-    if (nearest && !anywhere && (x < -MARGIN || x >= W + MARGIN || y < -MARGIN || y >= H + MARGIN)) return -1;
-    let i = xs.findIndex((v, k) => x >= v && x < v + widths[k]); if (i < 0) i = x < 0 ? 0 : n - 1;
-    return options[i].disabled ? -1 : i;
+  const local = (e: React.PointerEvent): [number, number] => { const r = root.current!.getBoundingClientRect(), k = r.width / (root.current!.offsetWidth || 1); return [(e.clientX - r.left) / k, (e.clientY - r.top) / k]; };
+  const mostlyInside = (x: number, y: number) => x >= -MARGIN && x < W + MARGIN && y >= -MARGIN && y < H + MARGIN;
+  const segmentAt = (x: number, y: number, nearest: boolean) => {
+    let best = Infinity, i = -1;
+    for (let k = 0; k < n; k++) {
+      const left = xs[k], right = left + widths[k];
+      if (x >= left && x < right && y >= 0 && y < H) { i = k; break; }
+      if (!nearest) continue;
+      const d = Math.fround(Math.hypot(Math.max(left - x, 0, x - right), Math.max(-y, 0, y - H)));
+      if (d < best) { best = d; i = k; }
+    }
+    return i < 0 || options[i].disabled ? -1 : i;
+  };
+  const scrollHost = touch === 'pan-y' && (style?.touchAction ?? touch) === 'pan-y';
+  const hold = (e: TouchEvent) => {
+    if (g.delayed === undefined && e.cancelable && e.touches.length === 1) e.preventDefault();
+  };
+  const aimDrag = () => {
+    const raw = centre(g.origin) + g.offset, lo = centre(0), hi = centre(n - 1);
+    aim(raw < lo ? lo + rubber(raw - lo) : raw > hi ? hi + rubber(raw - hi) : raw, DRAG, clock());
+  };
+  const begin = () => {
+    g.delayed = undefined;
+    if (g.selectedOrigin) { lens.press(); aimDrag(); }
+    kick();
   };
   const down = (e: React.PointerEvent) => {
-    if (disabled || g.tracking) return;
+    if (disabled || g.tracking || e.button !== 0) return;
     const [x, y] = local(e), i = segmentAt(x, y, false); if (i < 0) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    Object.assign(g, {tracking: true, id: e.pointerId, origin: i, selectedOrigin: i === index, highlighted: i, offset: 0, lastX: x});
-    if (g.selectedOrigin) { lens.press(); aim(centre(index), DRAG, clock()); }
-    kick();
+    Object.assign(g, {tracking: true, id: e.pointerId, origin: i, selectedOrigin: i === index, highlighted: i, inside: true, offset: 0, lastX: x});
+    if (scrollHost && e.pointerType === 'touch' && e.isPrimary) {
+      const target = e.target as HTMLElement;
+      target.addEventListener('touchmove', hold, {passive: false});
+      g.stopHold = () => target.removeEventListener('touchmove', hold);
+      g.delayed = window.setTimeout(begin, 150);
+    } else begin();
   };
-  const move = (e: React.PointerEvent) => {
-    if (!g.tracking || e.pointerId !== g.id) return;
-    const [x, y] = local(e);
-    g.highlighted = segmentAt(x, y, true, g.selectedOrigin);
-    if (g.selectedOrigin) {
-      g.offset += x - g.lastX; g.lastX = x;
-      const raw = centre(g.origin) + g.offset, lo = centre(0), hi = centre(n - 1);
-      aim(raw < lo ? lo + rubber(raw - lo) : raw > hi ? hi + rubber(raw - hi) : raw, DRAG, clock());
+  const finish = (to: number) => {
+    g.stopHold?.(); g.stopHold = undefined;
+    if (g.delayed !== undefined) {
+      clearTimeout(g.delayed);
+      g.delayed = undefined;
+      if (to >= 0 && g.selectedOrigin) lens.press();
     }
-    kick();
-  };
-  const up = (e: React.PointerEvent) => {
-    if (!g.tracking || e.pointerId !== g.id) return;
-    const to = e.type === 'pointercancel' ? -1 : g.highlighted;
     g.tracking = false;
     const next = to >= 0 ? to : index;
-    if (to >= 0 && !g.selectedOrigin) lens.press();
+    if (next !== index && !g.selectedOrigin) lens.press();
     lens.release();
     shownIndex.current = next;
     aim(centre(next), SETTLE, clock());
     if (to >= 0) choose(to);
     kick();
+  };
+  const move = (e: React.PointerEvent) => {
+    if (!g.tracking || e.pointerId !== g.id) return;
+    const [x, y] = local(e);
+    g.inside = g.selectedOrigin || mostlyInside(x, y);
+    if (g.inside) {
+      g.highlighted = segmentAt(x, y, true);
+      if (g.highlighted < 0) return finish(-1);
+    }
+    if (g.selectedOrigin) g.offset += x - g.lastX;
+    g.lastX = x;
+    if (g.delayed !== undefined) return;
+    if (g.selectedOrigin) {
+      if (!lens.lifted) lens.press();
+      aimDrag();
+    }
+    kick();
+  };
+  const up = (e: React.PointerEvent) => {
+    if (!g.tracking || e.pointerId !== g.id) return;
+    const valid = e.type === 'pointerup' && (g.selectedOrigin || mostlyInside(...local(e)));
+    const option = options[g.highlighted];
+    finish(valid && !disabled && option && !option.disabled ? g.highlighted : -1);
   };
   const ink = scheme === 'dark' ? '#fff' : '#000';
 
@@ -233,10 +306,11 @@ function PickerSegments<T>({options, selection: value, onChange, width, disabled
         {
 }
         {(() => {
+          const pressed = g.tracking && g.delayed === undefined;
           const labelsOf = (copy: boolean) => options.map((o, i) => {
             const tw = Math.ceil((shown[i] || texts[i]?.[i === index ? 1 : 0] || 0) * dpr - 1e-6) / dpr, left = round((widths[i] - tw) / 2, dpr);
-            const label = <span ref={copy ? undefined : (e) => { labels.current[i] = e; }} data-lg-font="segment" style={{position: 'absolute', left: 0, top: 0, lineHeight: `${LINE(dpr)}px`, whiteSpace: 'nowrap', textAlign: 'center', fontSize: FONT, fontWeight: (g.tracking && g.selectedOrigin ? i === g.highlighted : i === index) ? 500 : 400, color: ink,
-              opacity: g.tracking && !g.selectedOrigin && g.highlighted === i && i !== index ? HIGHLIGHT[scheme] : 1, transition: 'opacity .47s cubic-bezier(.25, .1, .25, 1)'}}>{o.label}</span>;
+            const label = <span ref={copy ? undefined : (e) => { labels.current[i] = e; }} data-lg-font="segment" style={{position: 'absolute', left: 0, top: 0, lineHeight: `${LINE(dpr)}px`, whiteSpace: 'nowrap', textAlign: 'center', fontSize: FONT, fontWeight: (pressed && g.selectedOrigin ? i === g.highlighted : i === index) ? 500 : 400, color: ink,
+              opacity: pressed && g.inside && !g.selectedOrigin && g.highlighted === i && i !== index ? HIGHLIGHT[scheme] : 1, transition: 'opacity .47s cubic-bezier(.25, .1, .25, 1)'}}>{o.label}</span>;
             const placed = <div style={{position: 'absolute', left: Math.floor(left), translate: `${left - Math.floor(left)}px 0`, top: round((H - LINE(dpr)) / 2, dpr)}}>{label}</div>;
             return copy ? <div key={i} aria-hidden="true" style={{position: 'absolute', ...at(xs[i], 0), width: widths[i], height: H}}>{placed}</div> : (
               <Radio.Root key={i} value={i} disabled={o.disabled} render={<div />} style={{position: 'absolute', ...at(xs[i], 0), width: widths[i], height: H}}>{placed}</Radio.Root>
@@ -246,7 +320,7 @@ function PickerSegments<T>({options, selection: value, onChange, width, disabled
           if (!lens.active) return <>{lens.element(scheme, 'default')}{labelsOf(false)}</>;
           const b = lens.bounds(), hole = `url("data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='${b.width}' height='${b.height}'><rect width='${b.width}' height='${b.height}' rx='${b.height / 2}'/></svg>`)}")`;
           return <>
-            {lens.element(scheme, 'default', undefined, {children: labelsOf(true), lens: [0.2 * Hl, -Hl / 4], size: [W, H]})}
+            {lens.element(scheme, 'default', undefined, {children: labelsOf(true), lens: [platform.lens.contentLens.height * Hl, platform.lens.contentLens.amount * Hl], size: [W, H]})}
             <GlassLayer style={{position: 'absolute', left: 0, top: 0, width: W, height: H, maskImage: `linear-gradient(#000, #000), ${hole}`, maskComposite: 'exclude',
               maskPosition: `0 0, ${b.left}px ${b.top}px`, maskSize: `100% 100%, ${b.width}px ${b.height}px`, maskRepeat: 'no-repeat'}}>{labelsOf(false)}</GlassLayer>
           </>;

@@ -1,11 +1,11 @@
 import type {CSSProperties, ReactNode, Ref} from 'react';
 import {GlassLayer, TouchPan} from './react';
 
-/** What content under a bar does: 'soft' (default: fades and blurs into the bar), 'hard' (a solid band behind the bar) or 'hidden' (nothing). */
-export type ScrollEdgeEffect = 'soft' | 'hard' | 'hidden';
+/** What content under a bar does: 'automatic' (default: what the iOS version does for that bar: 'soft' on 26.5), 'soft' (fades and blurs into the bar), 'hard' (a solid band behind the bar) or 'hidden' (nothing). */
+export type ScrollEdgeEffect = 'automatic' | 'soft' | 'hard' | 'hidden';
 
 /** A scroll view whose `bars` (a `<Toolbar>`, a `<TopBar>`) stay over its content, the content treated by `edgeEffect` where it passes under them. `scrollRef`: the scrolling element. `background`: a CSS background behind the content. */
-export function ScrollView({children, bars, edgeEffect = 'soft', scrollRef, pocketId, contentTop, lumaLead, background, className, style}: {children?: ReactNode; bars?: ReactNode; edgeEffect?: ScrollEdgeEffect;
+export function ScrollView({children, bars, edgeEffect = 'automatic', scrollRef, pocketId, contentTop, lumaLead, background, className, style}: {children?: ReactNode; bars?: ReactNode; edgeEffect?: ScrollEdgeEffect;
   scrollRef?: Ref<HTMLDivElement>; pocketId?: string; contentTop?: number; lumaLead?: number; background?: string; className?: string; style?: CSSProperties}) {
   return (
     <div data-lg-pocket={edgeEffect} data-lg-pocket-id={pocketId} style={{position: 'absolute', inset: 0}}>

@@ -1,7 +1,8 @@
 /// <reference types="@webgpu/types" preserve="true" />
 export {GlassRoot, Glass, GlassContainer, GlassLayer, GlassEdge, Vibrant, glassSupported, useGlassScheme, useGlassPlatform, useGlassSizeClass, useGlassIdiom, useFrameScope,
-  IOS26_5, IOS26_5_TINTED, derivePlatform} from './react';
-export type {GlassRootProps, GlassProps, GlassContainerProps, IconSet, Platform, SizeClass, Idiom} from './react';
+  IOS26_5, IOS26_5_TINTED, IOS27_2, ios27_2TintAmount, derivePlatform} from './react';
+export type {GlassRootProps, GlassProps, GlassContainerProps, IconSet, SizeClass, Idiom} from './react';
+export type {PlatformInput as Platform} from './platform/types';
 export type {GlassTint, Tone} from './palette';
 export {Button} from './button';
 export type {ButtonProps, ButtonSize, ButtonBorder} from './button';

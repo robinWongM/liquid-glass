@@ -4,7 +4,7 @@ import {createLumaPipelines, lumaUniform, lumaDispatch, lumaRegion} from './mate
 export const GAUSSIAN = [255, 253, 252, 251, 249, 246, 242, 237, 230, 222, 212, 200, 186, 170, 153, 136, 118, 101, 84, 68, 54, 42, 32, 24, 17, 12, 8, 5, 3, 2, 1, 0];
 
 const WGSL = `
-struct U { rect: vec4f, size: vec4f, contour: vec4f, alpha: vec4f, misc: vec4f };
+struct U { rect: vec4f, size: vec4f, contour: vec4f, alpha: vec4f, misc: vec4f, m0: vec4f, m1: vec4f, m2: vec4f, mo: vec4f, key: vec4f, keyw: vec4f, wide: vec4f };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var smp: sampler;
@@ -41,7 +41,7 @@ fn mask(p: vec2f) -> f32 {
   return bilinear(p, false);
 }
 @fragment fn capture(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  return textureSampleLevel(src, smp, (u.rect.xy + 2.0 * pos.xy) / u.size.zw, 0.0);
+  return textureSampleLevel(src, smp, (gridOrigin() + 2.0 * pos.xy) / u.size.zw, 0.0);
 }
 @fragment fn blur(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let a = bilinear(u.rect.xy + 2.0 * pos.xy, true);
@@ -72,6 +72,50 @@ fn narrow(uv: vec2f, axis: vec2f) -> vec4f {
   let c = narrow(pos.xy / vec2f(textureDimensions(src)), vec2f(0, 1));
   return vec4f(c.rgb / max(c.a, 0.001), 1.0);
 }
+fn gridOrigin() -> vec2f { return u.rect.xy - vec2f(u.m0.w, u.m1.w); }
+fn fromEdge(p: vec2f) -> f32 { return select(u.rect.y + u.rect.w - p.y, p.y - u.rect.y, u.misc.z > 0.5); }
+fn mask27rg(p: vec2f) -> vec2f { return textureSampleLevel(aux2, smp, vec2f(0.5, clamp(fromEdge(p) / u.rect.w, 0.0, 1.0)), 0.0).rg; }
+fn blurLod(b: f32) -> f32 { return max(0.0, log2(select(b, 1.0 + 0.5 * b, b < 2.0))); }
+fn vblur(uv: vec2f, b: f32) -> vec4f {
+  let l = blurLod(b);
+  let o = 0.25 * l / vec2f(textureDimensions(src));
+  return 0.25 * (textureSampleLevel(src, smp, uv + o, l) + textureSampleLevel(src, smp, uv + vec2f(o.x, -o.y), l)
+    + textureSampleLevel(src, smp, uv + vec2f(-o.x, o.y), l) + textureSampleLevel(src, smp, uv - o, l));
+}
+fn vblurWide(uv: vec2f, b: f32) -> vec4f {
+  let l = blurLod(b);
+  let o = 0.25 * l / vec2f(textureDimensions(src));
+  return 0.5 * (textureSampleLevel(src, smp, uv + o, l) + textureSampleLevel(src, smp, uv - o, l));
+}
+@fragment fn replay27(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let uv = (pos.xy - gridOrigin()) / (2.0 * u.size.xy);
+  let t = clamp((fromEdge(pos.xy) - u.keyw.z) / max(u.rect.w - u.keyw.z, 1.0), 0.0, 1.0);
+  let a = u.alpha.y * u.alpha.x * select(textureSampleLevel(aux2, smp, vec2f(0.5, t), 0.0).r, 1.0, u.alpha.w > 0.5);
+  return vec4f(textureSampleLevel(aux, smp, uv, 0.0).rgb * a, a);
+}
+@fragment fn blur27(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let m = mask27rg(gridOrigin() + 2.0 * pos.xy);
+  let b = u.alpha.z * m.r;
+  let uv = (pos.xy + u.keyw.yw) / vec2f(textureDimensions(src));
+  let a = vblur(uv, b);
+  let c = a.rgb / max(a.a, 0.001);
+  let wa = vblurWide(uv, u.wide.w);
+  let w = wa.rgb / max(wa.a, 1e-6);
+  let lo = m.g * u.wide.x;
+  let hi = m.g * u.wide.y;
+  let k = mix(lo * min(c, w) + hi * max(c, w) + (1.0 - lo - hi) * c, w, m.g * u.wide.z);
+  return vec4f(k, 1.0) * clamp(12.5 * b - 0.25, 0.0, 1.0);
+}
+@fragment fn composite27(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  var c = textureSampleLevel(src, smp, (pos.xy - gridOrigin()) / (2.0 * u.size.xy), 0.0);
+  if (u.mo.w < 0.5) { return c * u.alpha.x; }
+  let rgb = c.rgb / max(c.a, 0.001);
+  let m = clamp(vec3f(dot(u.m0.rgb, rgb), dot(u.m1.rgb, rgb), dot(u.m2.rgb, rgb)) + u.mo.rgb, vec3f(0), vec3f(1));
+  c = vec4f(m * c.a, c.a);
+  let d = u.rect.w - fromEdge(pos.xy);
+  let k = u.key * clamp(min(d + 0.5, u.keyw.x) - max(d - 0.5, 0.0), 0.0, 1.0);
+  return (k + c * (1.0 - k.a)) * u.alpha.x;
+}
 @fragment fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let uv = (pos.xy - u.rect.xy) / (2.0 * u.size.xy);
   let m = mask(pos.xy);
@@ -100,11 +144,16 @@ export interface PocketFrame {
   opacity: number;
   replay: number;
   black: number;
+  rebuilt?: {replay: number; replayFrom?: number; radius: number; mask: number[]; maskG: number[]; wide: {radius: number; min: number; max: number; mix: number}; matrix?: number[];
+    keyline?: {color: number[]; width: number}};
   luma: [number, number, number, number];
 }
 
-type Slot = {w: number; h: number; c: GPUTexture; b: GPUTexture; blur: GPUTexture; hard: GPUTexture[]; u: GPUBuffer; mipU: GPUBuffer[];
+type Slot = {w: number; h: number; pad: readonly number[]; c: GPUTexture; b: GPUTexture; blur: GPUTexture; hard: GPUTexture[]; u: GPUBuffer; mipU: GPUBuffer[];
   luma: {u: GPUBuffer; partial: GPUBuffer | null; out: GPUBuffer; read: GPUBuffer}[]; copied: boolean; mapping: boolean; hasB: boolean};
+
+const REBUILT_MIPS = 7;
+const REBUILT_PAD = 32;
 
 export async function createPocketGPU(device: GPUDevice) {
   const module = device.createShaderModule({label: 'scroll pocket', code: WGSL}), mipModule = device.createShaderModule({code: DOWNSAMPLE_WGSL});
@@ -116,22 +165,36 @@ export async function createPocketGPU(device: GPUDevice) {
   const over = {color: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha'}, alpha: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha'}} as const;
   const pipe = (entry: string, blend = false) => device.createRenderPipelineAsync({layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
     vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: entry, targets: [{format: 'rgba8unorm', ...(blend ? {blend: over} : {})}]}});
-  const [capture, blur, box4, narrowX, narrowY, composite, mip, lumaPipes] = await Promise.all([pipe('capture'), pipe('blur'), pipe('box4'), pipe('narrowX'), pipe('narrowY'),
-    pipe('composite', true), device.createRenderPipelineAsync({layout: 'auto', vertex: {module: mipModule, entryPoint: 'downsampleBlurVert'},
+  const [capture, blur, box4, narrowX, narrowY, composite, replay27, blur27, composite27, mip, lumaPipes] = await Promise.all([pipe('capture'), pipe('blur'), pipe('box4'), pipe('narrowX'), pipe('narrowY'),
+    pipe('composite', true), pipe('replay27', true), pipe('blur27'), pipe('composite27', true), device.createRenderPipelineAsync({layout: 'auto', vertex: {module: mipModule, entryPoint: 'downsampleBlurVert'},
       fragment: {module: mipModule, entryPoint: 'variableBlurDownsampleFrag', targets: [{format: 'rgba8unorm'}]}}), createLumaPipelines(device)]);
   const linear = device.createSampler({minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear'});
-  const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
+  const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
   const dummy = device.createTexture({size: [1, 1], format: 'rgba8unorm', usage});
   const slots = new Map<string, Slot>();
-  const slotFor = (id: string, w: number, h: number) => {
+  const masks = new WeakMap<number[], WeakMap<number[], GPUTexture>>();
+  const maskTexture = (r: number[], g: number[]) => {
+    let byG = masks.get(r);
+    if (!byG) masks.set(r, byG = new WeakMap());
+    let t = byG.get(g);
+    if (t) return t;
+    t = device.createTexture({size: [1, r.length], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+    const data = new Uint8Array(r.length * 256);
+    r.forEach((v, i) => data.set([v, g[i] ?? v, 0, 255], i * 256));
+    device.queue.writeTexture({texture: t}, data, {bytesPerRow: 256}, [1, r.length]);
+    byG.set(g, t);
+    return t;
+  };
+  const slotFor = (id: string, w: number, h: number, mips = 3, pad: readonly number[] = [0, 0]) => {
     let s = slots.get(id);
-    if (s && s.w === w && s.h === h) return s;
+    if (s && s.w === w && s.h === h && s.c.mipLevelCount === mips && s.pad[0] === pad[0] && s.pad[1] === pad[1]) return s;
     if (s) release(id);
     const t = (tw: number, th: number, mips = 1) => device.createTexture({size: [Math.max(1, tw), Math.max(1, th)], format: 'rgba8unorm', usage, mipLevelCount: mips});
     const hw = Math.ceil(w / 4), hh = Math.ceil(h / 4);
     const buf = (size: number, u: number) => device.createBuffer({size, usage: u});
-    s = {w, h, c: t(w, h, 3), b: t(w, h), blur: t(w, h), hard: [t(hw, hh), t(hw, hh), t(hw, hh)], u: buf(80, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
-      mipU: [0, 1].map(() => buf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
+    const whole = (v: number, before: number) => (before ? Math.ceil((before + v + REBUILT_PAD) / 2 ** (mips - 1)) * 2 ** (mips - 1) : v);
+    s = {w, h, pad, c: t(whole(w, pad[0]), whole(h, pad[1]), mips), b: t(w, h), blur: t(w, h), hard: [t(hw, hh), t(hw, hh), t(hw, hh)], u: buf(192, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+      mipU: Array.from({length: mips - 1}, () => buf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
       luma: [0, 1].map(() => ({u: buf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST), partial: null, out: buf(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
         read: buf(32, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST)})).slice(0, 2), copied: false, mapping: false, hasB: false};
     s.luma[1].read.destroy();
@@ -157,9 +220,23 @@ export async function createPocketGPU(device: GPUDevice) {
   const uniforms = (s: Slot, f: PocketFrame, scene: GPUTexture) => {
     const [x, y] = f.rect;
     device.queue.writeBuffer(s.u, 0, new Float32Array([x, y, f.rect[2], f.rect[3], s.w, s.h, scene.width, scene.height,
-      f.contour[0], f.contour[1], f.radius, f.grid[0], f.opacity, f.replay, f.black, f.style === 'hard' ? 1 : 0, f.contour[2], f.dpr, f.top ? 1 : 0, f.grid[1]]));
+      f.contour[0], f.contour[1], f.radius, f.grid[0], f.opacity, f.rebuilt ? f.rebuilt.replay : f.replay, f.rebuilt ? 1.6 * f.rebuilt.radius * f.dpr / 2 : f.black, f.style === 'hard' ? 1 : 0, f.contour[2], f.dpr, f.top ? 1 : 0, f.grid[1], ...extra(s, f)]));
   };
-  const half = (f: PocketFrame) => [Math.ceil(f.rect[2] / 2), Math.ceil(f.rect[3] / 2)] as const;
+  const extra = (s: Slot, f: PocketFrame) => {
+    const m = f.rebuilt?.matrix, k = f.rebuilt?.keyline;
+    const w = f.rebuilt?.wide, wide = w ? [w.min, w.max, w.mix, 1.6 * w.radius * f.dpr / 2] : [0, 0, 0, 0];
+    const [ox, oy] = odd(f);
+    if (!m) return [1, 0, 0, ox, 0, 1, 0, oy, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, s.pad[0], f.rebuilt?.replayFrom ?? 0, s.pad[1], ...wide];
+    const c = k?.color ?? [0, 0, 0, 0];
+    return [m[0], m[1], m[2], ox, m[5], m[6], m[7], oy, m[10], m[11], m[12], 0, m[4], m[9], m[14], 1, c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3], (k?.width ?? 0) * f.dpr, s.pad[0], 0, s.pad[1], ...wide];
+  };
+  const odd = (f: PocketFrame) => (f.rebuilt ? [f.rect[0] & 1, f.rect[1] & 1] : [0, 0]) as [number, number];
+  const half = (f: PocketFrame) => { const [ox, oy] = odd(f); return [Math.ceil((f.rect[2] + ox) / 2), Math.ceil((f.rect[3] + oy) / 2)] as const; };
+  const padOf = (f: PocketFrame) => {
+    if (!f.rebuilt) return [0, 0];
+    const k = 2 ** (REBUILT_MIPS - 1), o = odd(f);
+    return [0, 1].map((i) => { const at = (((f.rect[i] - o[i]) / 2) % k + k) % k; return at < REBUILT_PAD ? at + k : at; });
+  };
   const luma = (enc: GPUCommandEncoder, t: GPUTexture, level: number, bounds: number[], l: Slot['luma'][number]) => {
     const region = lumaRegion(bounds, level);
     const dispatch = lumaDispatch(region.origin, region.bounds), bytes = Math.max(1, dispatch.threadGroupCount) * 16;
@@ -176,24 +253,33 @@ export async function createPocketGPU(device: GPUDevice) {
     c.dispatchWorkgroups(1, 1, 1);
     c.end();
   };
-  const lumaBounds = (f: PocketFrame, s: Slot, level: number) => {
-    const k = 2 ** level, x0 = Math.max(0, Math.floor((f.luma[0] - f.rect[0]) / 2)), y0 = Math.max(0, Math.floor((f.luma[1] - f.rect[1]) / 2));
-    const x1 = Math.min(s.w, Math.ceil((f.luma[0] + f.luma[2] - f.rect[0]) / 2)), y1 = Math.min(s.h, Math.ceil((f.luma[1] + f.luma[3] - f.rect[1]) / 2));
-    return [x0, y0, Math.max(k, x1 - x0), Math.max(k, y1 - y0)];
+  const lumaBounds = (f: PocketFrame, s: Slot, level: number, pad: readonly number[] = [0, 0]) => {
+    const [ox, oy] = odd(f), gx = f.rect[0] - ox, gy = f.rect[1] - oy;
+    const k = 2 ** level, x0 = Math.max(0, Math.floor((f.luma[0] - gx) / 2)), y0 = Math.max(0, Math.floor((f.luma[1] - gy) / 2));
+    const x1 = Math.min(s.w, Math.ceil((f.luma[0] + f.luma[2] - gx) / 2)), y1 = Math.min(s.h, Math.ceil((f.luma[1] + f.luma[3] - gy) / 2));
+    return [x0 + pad[0], y0 + pad[1], Math.max(k, x1 - x0), Math.max(k, y1 - y0)];
   };
   return {
     background(enc: GPUCommandEncoder, id: string, scene: GPUTexture, f: PocketFrame) {
-      const [w, h] = half(f), s = slotFor(id, w, h);
+      const [w, h] = half(f), s = slotFor(id, w, h, f.rebuilt ? REBUILT_MIPS : 3, padOf(f));
       uniforms(s, f, scene);
       draw(enc, s.b.createView(), capture, group(scene, s));
       s.hasB = true;
     },
     edge(enc: GPUCommandEncoder, id: string, scene: GPUTexture, f: PocketFrame) {
-      const [w, h] = half(f), s = slotFor(id, w, h);
+      const mips = f.rebuilt ? REBUILT_MIPS : 3, [w, h] = half(f), s = slotFor(id, w, h, mips, padOf(f));
       uniforms(s, f, scene);
-      draw(enc, s.c.createView({baseMipLevel: 0, mipLevelCount: 1}), capture, group(scene, s));
-      for (let l = 1; l < 3; l++) {
-        device.queue.writeBuffer(s.mipU[l - 1], 0, new Float32Array([0, 2 ** (l - 1) / w, 2 ** (l - 1) / h, 0, 0, 0, 1, 1]));
+      const x0 = Math.max(0, f.rect[0]), y0 = Math.max(0, f.rect[1]), x1 = Math.min(scene.width, f.rect[0] + f.rect[2]), y1 = Math.min(scene.height, f.rect[1] + f.rect[3]);
+      const shown = f.style !== 'hidden' && f.opacity > 0 && s.hasB && x1 > x0 && y1 > y0;
+      const rebuilt = f.rebuilt && f.style !== 'hidden' ? f.rebuilt : null;
+      if (rebuilt && shown) draw(enc, scene.createView(), replay27, group(dummy, s, s.b, maskTexture(rebuilt.mask, rebuilt.maskG)), true, [x0, y0, x1 - x0, y1 - y0]);
+      if (!s.pad[0]) draw(enc, s.c.createView({baseMipLevel: 0, mipLevelCount: 1}), capture, group(scene, s));
+      else {
+        draw(enc, s.blur.createView(), capture, group(scene, s));
+        enc.copyTextureToTexture({texture: s.blur}, {texture: s.c, origin: [s.pad[0], s.pad[1]]}, [w, h]);
+      }
+      for (let l = 1; l < s.c.mipLevelCount; l++) {
+        device.queue.writeBuffer(s.mipU[l - 1], 0, new Float32Array([0, 2 ** (l - 1) / s.c.width, 2 ** (l - 1) / s.c.height, 0, 0, 0, 1, 1]));
         const r = enc.beginRenderPass({colorAttachments: [{view: s.c.createView({baseMipLevel: l, mipLevelCount: 1}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
         r.setPipeline(mip);
         r.setBindGroup(0, device.createBindGroup({layout: mip.getBindGroupLayout(0), entries: [{binding: 0, resource: s.c.createView({baseMipLevel: l - 1, mipLevelCount: 1})},
@@ -201,12 +287,17 @@ export async function createPocketGPU(device: GPUDevice) {
         r.draw(3); r.end();
       }
       if (!s.mapping) {
-        luma(enc, s.c, 2, lumaBounds(f, s, 2), s.luma[0]);
+        luma(enc, s.c, 2, lumaBounds(f, s, 2, s.pad), s.luma[0]);
         enc.copyBufferToBuffer(s.luma[0].out, 0, s.luma[0].read, 0, 16);
         if (s.hasB) { luma(enc, s.b, 0, lumaBounds(f, s, 0), s.luma[1]); enc.copyBufferToBuffer(s.luma[1].out, 0, s.luma[0].read, 16, 16); }
         s.copied = true;
       }
-      if (f.style === 'hidden' || !(f.opacity > 0) || !s.hasB) return false;
+      if (!shown) return false;
+      if (rebuilt) {
+        draw(enc, s.blur.createView(), blur27, group(s.c, s, dummy, maskTexture(rebuilt.mask, rebuilt.maskG), s.c.mipLevelCount));
+        draw(enc, scene.createView(), composite27, group(s.blur, s), true, [x0, y0, x1 - x0, y1 - y0]);
+        return true;
+      }
       let blurred = s.blur;
       if (f.style === 'soft' && f.blur) draw(enc, s.blur.createView(), blur, group(s.c, s, dummy, dummy, 3));
       else if (f.style === 'soft') { enc.beginRenderPass({colorAttachments: [{view: s.blur.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]}).end(); }
@@ -216,8 +307,6 @@ export async function createPocketGPU(device: GPUDevice) {
         draw(enc, s.hard[2].createView(), narrowY, group(s.hard[1], s));
         blurred = s.hard[2];
       }
-      const x0 = Math.max(0, f.rect[0]), y0 = Math.max(0, f.rect[1]), x1 = Math.min(scene.width, f.rect[0] + f.rect[2]), y1 = Math.min(scene.height, f.rect[1] + f.rect[3]);
-      if (x1 <= x0 || y1 <= y0) return false;
       draw(enc, scene.createView(), composite, group(blurred, s, s.b), true, [x0, y0, x1 - x0, y1 - y0]);
       return true;
     },
@@ -235,7 +324,6 @@ export async function createPocketGPU(device: GPUDevice) {
     },
     release,
     ids: () => [...slots.keys()],
-    inFlight: () => [...slots.values()].filter((s) => s.mapping).length,
   };
 }
 export type PocketGPU = Awaited<ReturnType<typeof createPocketGPU>>;

@@ -45,14 +45,17 @@
     padding: 0;
   }
   .lg-search-input::placeholder {
-    color: var(--lg-secondary-label);
+    color: var(--lg-prompt, var(--lg-secondary-label));
+    font-weight: var(--lg-prompt-weight, inherit);
     opacity: 1;
   }
+  [data-lg-collapsing] .lg-search-input::placeholder { color: transparent; }
   .lg-search-input::-webkit-search-cancel-button,
   .lg-search-input::-webkit-search-decoration {
     appearance: none;
     display: none;
   }
+  [data-lg-rise]::before { content: ''; display: block; margin-top: var(--lg-rise); }
   [data-lg-alert-input]::placeholder {
     color: var(--lg-alert-placeholder);
     opacity: 1;

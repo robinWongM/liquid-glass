@@ -14,17 +14,20 @@ const UNIFORM: [name: string, lanes: 1 | 4][] = [
   ['complexRefraction', 1], ['shadowDistanceOffset', 1], ['shadowCM0', 4], ['shadowCM1', 4], ['shadowCM2', 4], ['bleedCM0', 4], ['bleedCM1', 4],
   ['bleedCM2', 4], ['bleedBlurRadius', 1], ['bleedAmount', 1], ['bleedInvHeight', 1], ['bleedOpacity', 1], ['bleedDistance0', 1],
   ['bleedDistance1', 1], ['bleedDarkenScale', 1], ['bleedDarkenOffset', 1],
+  ['ios27', 1], ['ringOffsetX', 1], ['ringOffsetY', 1], ['ringStroke', 1], ['ringBlur', 1], ['ringOpacity', 1], ['ringMask', 1], ['kfDirX', 1],
+  ['kfDirY', 1], ['kfHeight', 1], ['kfCosSpread', 1], ['kfBias', 1], ['kfOffset', 1], ['kfColorBias', 1], ['kfOuter', 1], ['kfAlpha', 1],
+  ['kfMinMax', 1], ['fillOn', 1], ['fillRadius', 1], ['fillLighten', 1], ['fillDarken', 1], ['fillNormal', 1], ['maxLumaK', 1], ['pad27', 1],
 ];
 export const LANE: Record<string, number> = {};
 let lanes = 0;
 for (const [name, n] of UNIFORM) { LANE[name] = lanes; lanes += n; }
+export const MATERIAL_UNIFORM_BYTES = lanes * 4;
 export const MATERIAL_STRUCT_WGSL = `struct GlassMaterialUniform {\n${UNIFORM.map(([name, n]) => `  ${name}: ${n === 4 ? 'vec4<f32>' : 'f32'},`).join('\n')}\n};`;
 const INFINITE = new Set(['outerRefractionInvHeight', 'shadowInvHeight', 'shadowInvRadius', 'bleedInvHeight'].map((k) => LANE[k]));
 
 export type MaterialFields = Record<string, number | number[]>;
 
-export function packMaterial(fields: MaterialFields, {width, height, sourceUVTransform, sdfUVTransform}: {width: number; height: number; sourceUVTransform: number[]; sdfUVTransform: number[]},
-  injected: [name: string, lane: number, value: number][] | null = null) {
+export function packMaterial(fields: MaterialFields, {width, height, sourceUVTransform, sdfUVTransform}: {width: number; height: number; sourceUVTransform: number[]; sdfUVTransform: number[]}) {
   if (![width, height].every((x) => Number.isFinite(x) && x > 0)) throw new TypeError('positive material extent required');
   for (const v of [sourceUVTransform, sdfUVTransform]) if (v?.length !== 4 || !Array.from(v).every(Number.isFinite)) throw new TypeError('finite source and SDF UV transforms required');
   const u = new Float32Array(lanes);
@@ -32,7 +35,6 @@ export function packMaterial(fields: MaterialFields, {width, height, sourceUVTra
   u.set(sourceUVTransform, LANE.sourceUVTransform); u.set(sdfUVTransform, LANE.sdfUVTransform);
   u.set([width, height, 1 / width, 1 / height], LANE.renderExtent);
   u[LANE.edrScale] = 1; u[LANE.unit] = 1;
-  for (const [name, lane, value] of injected ?? []) if (name in LANE) u[LANE[name] + lane] = value;
   check(u);
   return u;
 }
@@ -62,7 +64,11 @@ const KEYS = new Set(['inputBleedAmount', 'inputBleedBlurRadius', 'inputBleedCol
   'inputOuterRefractionHeight', 'inputRefractionDistance0', 'inputRefractionDistance1', 'inputRefractionOpacity', 'inputSDRGradientDistance0', 'inputSDRGradientDistance1',
   'inputSDRHoldingToneEnabled', 'inputSDRHoldingToneWhite', 'inputSDRShadowOpacity', 'inputShadowAmount', 'inputShadowBlurRadius', 'inputShadowColorMatrixBlack',
   'inputShadowColorMatrixFillColor', 'inputShadowColorMatrixSaturation', 'inputShadowColorMatrixWhite', 'inputShadowDistanceOffset', 'inputShadowHeight', 'inputShadowOffset',
-  'inputShadowOpacity', 'inputShadowRadius', 'inputShadowVibrancyContribution', 'inputSourceSublayerName']);
+  'inputShadowOpacity', 'inputShadowRadius', 'inputShadowVibrancyContribution', 'inputSourceSublayerName',
+  'inputKeyFillHighlightAmount', 'inputKeyFillHighlightAngle', 'inputKeyFillHighlightColorBias', 'inputKeyFillHighlightEffectOffset', 'inputKeyFillHighlightHeight',
+  'inputKeyFillHighlightSpread', 'inputKeyFillHighlightSpreadSDR', 'inputRingShadowOffset', 'inputRingShadowStrokeWidth', 'inputRingShadowBlurRadius',
+  'inputRingShadowOpacity', 'inputRingShadowMask', 'inputBlurFillBlurRadius', 'inputBlurFillNormalOpacity', 'inputBlurFillLightenOpacity',
+  'inputBlurFillDarkenOpacity', 'inputFaceColorMatrixMaxLuma', 'inputFaceColorMatrixMaxLumaSDR']);
 const COLOURS = ['inputFaceColorMatrixFillColor', 'inputBleedColorMatrixFillColor', 'inputShadowColorMatrixFillColor'];
 
 function reader(inputs: Inputs) {
@@ -162,13 +168,53 @@ export function host(inputs: Inputs, {dpr: s, extent, sourceSize, sourceScale, r
     bleedDarkenScale: darken !== 0 ? 1 : -1, bleedDarkenOffset: darken === 0 ? 1 : 0,
   };
 
+  if ('inputKeyFillHighlightAmount' in inputs) Object.assign(fields, ios27Fields(get, {raster, s, extent, hdr, blurScale}));
+
   const b = (key: string, d: number) => { const v = r.num(key, d); if (!Number.isFinite(v)) throw new RangeError('finite backdrop filter values required'); return v; };
   const radius = f(b('inputBlurRadius', 30));
   const uniform = !(b('inputShadowOpacity', 1) > 0) && !(b('inputBleedOpacity', 1) > 0) && b('inputBlurOpacity0', 1) === 1 && b('inputBlurOpacity2', 0.1) === 1
     && b('inputBlurOpacity3', 0.1) === 1 && b('inputBlurOpacity4', 0.4) === 1;
-  const blur = Object.freeze({shadow: f(r.shadowBlurRadius), bleed: f(r.bleedBlurRadius), radius, uniform, minimumOperand: uniform ? radius : f(b('inputBlurOpacity3', 0.4))});
+  const blur = Object.freeze({shadow: f(r.shadowBlurRadius), bleed: f(r.bleedBlurRadius), radius, uniform, minimumOperand: uniform ? radius : f(b('inputBlurOpacity3', 0.4)),
+    ...('inputBlurFillBlurRadius' in inputs ? {range: ios27BlurRange(b, radius)} : null)});
 
   const outer = raster ? null : Object.freeze({sourceScale, shadowExtent: r.num('inputShadowRadius', 25), shadowOffset: Object.freeze(shadowOffset.slice()),
     hostLinear: Object.freeze([s, 0, 0, s]), layerLinear: Object.freeze([s, 0, 0, s])});
   return {fields, blur, outer};
+}
+
+function ios27BlurRange(b: (key: string, d: number) => number, radius: number): readonly [number, number] {
+  const ops = [0, 1, 2, 3].map((i) => b(`inputBlurOpacity${i}`, 1));
+  let lo = f(radius * f(Math.min(...ops))), hi = f(radius * f(Math.max(...ops)));
+  const join = (v: number) => { v = f(v); if (lo > v) lo = v; if (hi < v) hi = v; };
+  const vibrancy = b('inputShadowOpacity', 1) > 0 ? b('inputShadowVibrancyContribution', 1) : 0;
+  if (vibrancy > 0) join(b('inputShadowBlurRadius', 25) * 0.5);
+  if (b('inputBleedOpacity', 1) > 0) join(b('inputBleedBlurRadius', 100) * 0.5);
+  if (b('inputBlurFillDarkenOpacity', 0) > 0 || b('inputBlurFillLightenOpacity', 0) > 0 || b('inputBlurFillNormalOpacity', 0) > 0) join(b('inputBlurFillBlurRadius', 0));
+  return [lo, hi];
+}
+
+function ios27Fields(get: (key: string, d: number) => number, {raster, s, extent, hdr, blurScale}: {raster: boolean; s: number; extent: number[]; hdr: number; blurScale: number}): MaterialFields {
+  const clamp01 = (v: number) => v > 1 ? 1 : v < 0 ? 0 : v;
+  const ring = get('inputRingShadowOffset', 0);
+  const ringXY = raster ? [f(-f(fma64(f(s), 0, ring * 0)) / extent[0]), f(-f(fma64(f(s), ring, 0 * 0)) / extent[1])] : [-0, -f(ring)];
+  const height = get('inputKeyFillHighlightHeight', 0), angle = get('inputKeyFillHighlightAngle', 0), amount = get('inputKeyFillHighlightAmount', 0);
+  const spread = f(get('inputKeyFillHighlightSpread', 0)), spreadSDR = f(get('inputKeyFillHighlightSpreadSDR', spread));
+  const offset = f(get('inputKeyFillHighlightEffectOffset', 0)), colorBias = f(get('inputKeyFillHighlightColorBias', 0));
+  let [lighten, darken] = [f(get('inputBlurFillLightenOpacity', 0)), f(get('inputBlurFillDarkenOpacity', 0))].map((v) => v > 1 ? 1 : v < 0 ? 0 : v);
+  const sum = f(lighten + darken);
+  if (sum > 1) { lighten = f(lighten / sum); darken = f(darken / sum); }
+  const normal = clamp01(f(get('inputBlurFillNormalOpacity', 0)));
+  const fillOn = normal > 0 || darken > 0 || lighten > 0;
+  const anyFill = get('inputBlurFillDarkenOpacity', 0) > 0 || get('inputBlurFillLightenOpacity', 0) > 0 || get('inputBlurFillNormalOpacity', 0) > 0;
+  const maxLuma = f(get('inputFaceColorMatrixMaxLuma', 1)), maxLumaSDR = f(get('inputFaceColorMatrixMaxLumaSDR', maxLuma));
+  const luma = f(fma32(f(maxLuma - maxLumaSDR), hdr, maxLumaSDR));
+  return {
+    ios27: 1, ringOffsetX: ringXY[0], ringOffsetY: ringXY[1], ringStroke: f(get('inputRingShadowStrokeWidth', 0)), ringBlur: f(get('inputRingShadowBlurRadius', 0)),
+    ringOpacity: clamp01(f(get('inputRingShadowOpacity', 0))), ringMask: f(get('inputRingShadowMask', 1)),
+    kfDirX: f(Math.sin(angle)), kfDirY: f(-f(Math.cos(angle))), kfHeight: f(height),
+    kfCosSpread: f(Math.cos(f(fma32(f(spread - spreadSDR), hdr, spreadSDR)))), kfBias: amount !== 0 ? f(1 / amount - 2) : 0, kfOffset: offset,
+    kfColorBias: colorBias, kfOuter: offset < 0 && Math.abs(f(height) + offset) < 0.001 ? 1 : 0, kfAlpha: offset < 0 ? 1 : 0, kfMinMax: colorBias !== 0 ? 1 : 0,
+    fillOn: fillOn ? 1 : 0, fillRadius: anyFill ? f(f(get('inputBlurFillBlurRadius', 0)) * blurScale) : 0, fillLighten: lighten, fillDarken: darken, fillNormal: normal,
+    maxLumaK: f(1 - (luma < 0 ? 0 : luma > 1 ? 1 : luma)),
+  };
 }

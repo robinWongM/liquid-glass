@@ -70,6 +70,11 @@ fn locate(k: i32) -> i32 {
   return clip(select(points[2u * k + 1u], points[2u * k], corner == 1u));
 }
 @fragment fn interiorFragment(@builtin(front_facing) front: bool) -> @location(0) vec4f { return vec4f(select(-1.0, 1.0, front), 0, 0, 1); }
+@fragment fn distanceFragmentHalf(i: Distance) -> @location(0) vec4f {
+  let t = saturate(dot(i.q, i.e) * i.denom);
+  let r = fma(i.e, vec2f(-t), i.q);
+  return vec4f(.5 - .5 * saturate(sqrt(dot(r, r))), 0, 0, 1);
+}
 struct Resolve { offset: vec2i, region: vec2i, innerAlpha: f32, outerAlpha: f32 };
 @group(0) @binding(0) var<uniform> resolve: Resolve;
 @group(0) @binding(1) var accumulator: texture_2d<f32>;
@@ -79,6 +84,16 @@ struct Resolve { offset: vec2i, region: vec2i, innerAlpha: f32, outerAlpha: f32 
   let a = textureLoad(accumulator, vec2i(position.xy), 0).r; let w = floor(a);
   return vec4f(h(select(0.0, h(h(1.0 - a) + w), w != 0.0) * resolve.innerAlpha), 0, 0, 1);
 }
+@fragment fn resolveInnerHalf(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let a = textureLoad(accumulator, vec2i(position.xy), 0).r; let w = floor(a);
+  return vec4f(h(select(0.0, h(fma(w - a, 2.0, 1.0)), w != 0.0) * resolve.innerAlpha), 0, 0, 1);
+}
+@fragment fn resolveOuterHalf(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let at = vec2i(position.xy) + resolve.offset;
+  if (any(at < vec2i(0)) || any(at >= resolve.region)) { return vec4f(0, 0, 0, 1); }
+  let a = textureLoad(accumulator, at, 0).r; let w = floor(a);
+  return vec4f(saturate(h(textureLoad(inner, at, 0).r + h(select(h((a - w) * 2.0), 1.0, w != 0.0) * resolve.outerAlpha))), 0, 0, 1);
+}
 @fragment fn resolveOuter(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let at = vec2i(position.xy) + resolve.offset;
   if (any(at < vec2i(0)) || any(at >= resolve.region)) { return vec4f(0, 0, 0, 1); }
@@ -87,21 +102,37 @@ struct Resolve { offset: vec2i, region: vec2i, innerAlpha: f32, outerAlpha: f32 
   return vec4f(saturate(h(textureLoad(inner, at, 0).r + h(c1 * resolve.outerAlpha))), 0, 0, 1);
 }`;
 const IMAGE_WGSL = `
-struct Params { origin: vec2f, size: vec2f, zero: f32, one: f32, innerAlpha: f32, outerAlpha: f32, innerSlope: f32, outerSlope: f32, outerQuad: f32, squash: f32, scale: f32, smoothness: f32, outside: f32 };
+struct Params { origin: vec2f, size: vec2f, zero: f32, one: f32, innerAlpha: f32, outerAlpha: f32, innerSlope: f32, outerSlope: f32, outerQuad: f32, squash: f32, scale: f32, smoothness: f32, outside: f32, pad: f32, image: vec2f, innerRadius: f32, outerRadius: f32, inset: f32, pad2: f32, clip: vec2f };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var encoded: texture_2d<f32>;
 @group(0) @binding(2) var previous: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 2 - 1, f32(i >> 1u) * 2 - 1, 0, 1); }
 fn half1(x: f32) -> f32 { return quantizeToF16(x); }
-fn distance(p: vec2f, quad: f32) -> f32 {
-  let a = p.x / quad * params.squash; let b = p.y / quad;
-  return sqrt(a * a + b * b) - params.size.y * .5 / quad;
+struct Ramp { @builtin(position) position: vec4f, @location(0) at: vec2f, @location(1) @interpolate(flat) outer: u32 };
+const RAMP = array(1u, 0u, 2u, 3u, 4u, 0u, 5u, 1u, 6u, 2u, 7u, 3u, 4u, 0u, 5u, 4u, 6u, 7u);
+@vertex fn rampVertex(@builtin(vertex_index) i: u32, @builtin(instance_index) outer: u32) -> Ramp {
+  let v = RAMP[i]; let c = v & 3u;
+  let unit = vec2f(f32(c == 1u || c == 2u), f32(c > 1u));
+  let half = select(params.size * .5, vec2f(params.outerQuad * .5 / params.squash, params.outerQuad * .5), outer == 1u);
+  let corner = select(unit, unit + select(vec2f(1), vec2f(-1), unit > vec2f(.5)) * params.inset, v > 3u);
+  let px = (mix(-half, half, corner) - params.origin) * params.scale;
+  var o: Ramp;
+  o.position = vec4f(px.x / params.image.x * 2 - 1, 1 - px.y / params.image.y * 2, 0, 1);
+  o.at = corner - vec2f(.5);
+  o.outer = select(outer, 2u, i >= 14u);
+  return o;
 }
+@fragment fn ramp(i: Ramp) -> @location(0) vec4f {
+  if (i.outer == 2u) { return vec4f(params.outerAlpha, 0, 0, 1); }
+  let d = sqrt(i.at.x * i.at.x + i.at.y * i.at.y);
+  if (i.outer == 0u) { return vec4f(half1(half1(clamp((d - params.innerRadius) * -params.innerSlope, 0, 1)) * params.innerAlpha), 0, 0, 1); }
+  return vec4f(half1(half1(1 - half1(clamp((d - params.outerRadius) * params.outerSlope, 0, 1))) * params.outerAlpha), 0, 0, 1);
+}
+@group(0) @binding(3) var innerRamp: texture_2d<f32>;
+@group(0) @binding(4) var outerRamp: texture_2d<f32>;
 @fragment fn encode(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let p = params.origin + position.xy / params.scale;
-  let inner = half1(half1(clamp(distance(p, params.size.y) * -params.innerSlope, 0, 1)) * params.innerAlpha);
-  let outer = half1(half1(1 - half1(clamp(distance(p, params.outerQuad) * params.outerSlope, 0, 1))) * params.outerAlpha);
-  return vec4f(half1(inner + outer), 0, 0, 1);
+  let at = vec2i(position.xy);
+  return vec4f(half1(textureLoad(innerRamp, at, 0).r + textureLoad(outerRamp, at, 0).r), 0, 0, 1);
 }
 fn read(p: vec2i) -> f32 {
   let size = vec2i(textureDimensions(encoded));
@@ -118,8 +149,38 @@ fn decoded(position: vec4f) -> vec4f {
   return vec4f(decoded, quantizeToF16(-g), 1);
 }
 @fragment fn decode(@builtin(position) position: vec4f) -> @location(0) vec4f { return decoded(position); }
-@fragment fn decodeUnion(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let a = decoded(position);
+@group(0) @binding(5) var field: texture_2d<f32>;
+@group(0) @binding(6) var bilinear: sampler;
+@group(0) @binding(7) var<uniform> blur: Blur;
+struct Blur { direction: vec2f, count: u32, unused: u32, taps: array<vec4f, 8> };
+@fragment fn blurField(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let size = vec2f(textureDimensions(field));
+  var sum = 0.0;
+  for (var k = 0u; k < blur.count; k++) {
+    let o = blur.taps[k].x * blur.direction; let w = blur.taps[k].y;
+    sum += quantizeToF16(textureSampleLevel(field, bilinear, clamp(position.xy - o, vec2f(.5), size - .5) / size, 0).r) * w;
+    sum += quantizeToF16(textureSampleLevel(field, bilinear, clamp(position.xy + o, vec2f(.5), size - .5) / size, 0).r) * w;
+  }
+  return vec4f(quantizeToF16(sum), 0, 0, 1);
+}
+@group(0) @binding(8) var gradient: texture_2d<f32>;
+@fragment fn gradientOf(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let at = vec2i(position.xy); let last = vec2i(textureDimensions(field)) - 1;
+  if (textureLoad(encoded, at, 0).r == 0) { return vec4f(0); }
+  let r = array(textureLoad(field, min(at + vec2i(1, 0), last), 0).r, textureLoad(field, max(at - vec2i(1, 0), vec2i(0)), 0).r, textureLoad(field, min(at + vec2i(0, 1), last), 0).r, textureLoad(field, max(at - vec2i(0, 1), vec2i(0)), 0).r);
+  var g = vec2f(half1(r[0] - r[1]), half1(r[2] - r[3]));
+  if (any(g != vec2f(0))) { g = g * inverseSqrt(dot(g, g)); }
+  return vec4f(quantizeToF16(-g), 0, 1);
+}
+fn decodedBlurred(position: vec4f) -> vec4f {
+  let at = vec2i(position.xy) - vec2i(params.origin); let x = f32(at.x) + .5;
+  if (x < params.clip.x || x >= params.clip.y) { return vec4f(params.zero, 0, 0, 1); }
+  return vec4f(textureLoad(encoded, at, 0).r * (params.one - params.zero) + params.zero, textureLoad(gradient, at, 0).rg, 1);
+}
+@fragment fn decodeBlurred(@builtin(position) position: vec4f) -> @location(0) vec4f { return decodedBlurred(position); }
+@fragment fn decodeUnion(@builtin(position) position: vec4f) -> @location(0) vec4f { return unioned(position, decoded(position)); }
+@fragment fn decodeUnionBlurred(@builtin(position) position: vec4f) -> @location(0) vec4f { return unioned(position, decodedBlurred(position)); }
+fn unioned(position: vec4f, a: vec4f) -> vec4f {
   let stored = textureLoad(previous, vec2i(position.xy), 0);
   let b = select(stored, vec4f(10000, 0, 0, 0), stored.w == 0);
   let w = max(params.smoothness, .0001) * clamp(.5 - .5 * dot(a.yz, b.yz), 0, 1);
@@ -140,49 +201,95 @@ function reciprocal(d) {
   return f(x * f(-d * x + 2));
 }
 const slope = (distance, quad) => half(f(quad * half(reciprocal(f(distance)))));
+const GRADIENT_BLUR = [[0.657535493, 0.182184413], [2.44915581, 0.175756738], [4.40918207, 0.100408725], [6.3703742, 0.0416501239]], MARGIN = 2;
+
+const radiusIn = (radius, quad) => f(radius * reciprocal(f(quad)));
+const insetIn = (radius, quad) => f(f(f(f(quad * .5) - radius) + f(f(quad * .5) - f(radius * f(Math.SQRT1_2)))) * reciprocal(f(quad)));
 
 export function createContentsSDF(device) {
   const module = device.createShaderModule({code: IMAGE_WGSL}), target = {format: 'rgba16float'}, usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
   const pipeline = (entryPoint) => device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint, targets: [target]}, primitive: {topology: 'triangle-strip'}});
+  const rampPipe = device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: 'rampVertex'}, fragment: {module, entryPoint: 'ramp', targets: [{format: 'r16float'}]}, primitive: {topology: 'triangle-strip'}});
   const encodePipe = pipeline('encode'), decodePipe = pipeline('decode'), unionPipe = pipeline('decodeUnion');
+  let blurred = null;
+  const blurs = () => (blurred ??= {
+    blur: device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'blurField', targets: [{format: 'r16float'}]}, primitive: {topology: 'triangle-strip'}}),
+    gradient: device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'gradientOf', targets: [{format: 'rg16float'}]}, primitive: {topology: 'triangle-strip'}}),
+    decode: pipeline('decodeBlurred'), union: pipeline('decodeUnionBlurred'), sampler: device.createSampler({magFilter: 'linear', minFilter: 'linear'}),
+    uniforms: [[1, 0], [0, 1]].map((direction) => {
+      const b = device.createBuffer({size: 144, usage}), data = new Float32Array(36);
+      data.set(direction); new Uint32Array(data.buffer)[2] = GRADIENT_BLUR.length; GRADIENT_BLUR.forEach((t, i) => data.set(t, 4 + 4 * i));
+      device.queue.writeBuffer(b, 0, data);
+      return b;
+    })});
   const paths = pathProducer(device);
   return () => {
-    const imageU = device.createBuffer({size: 64, usage}), decodeU = device.createBuffer({size: 64, usage});
-    let image = null, key = '', path = null;
+    const imageU = device.createBuffer({size: 104, usage}), decodeU = device.createBuffer({size: 104, usage});
+    let image = null, key = '', path = null, ramps = null, fields = null;
     return {
       get image() { return image; },
+      get gradient() { return fields?.[2] ?? null; },
       get pathData() { return path?.data; },
       /** @param o.bounds @param o.target @param o.zero @param o.previous @param o.path */
-      encode(encoder, {bounds: [x, y, w, h], zero, one, scale, target: atlas, origin: [ox, oy], previous = null, smoothness = 0, path: pathShape = null}) {
-        const left = Math.floor(x - zero), top = Math.floor(y - zero), columns = Math.round((Math.ceil(x + w + zero) - left) * scale), rows = Math.round((Math.ceil(y + h + zero) - top) * scale);
-        const inner = f(-one / (zero - one)), outerQuad = f(h + 2 * f(zero)), centre = [left - x - w / 2, top - y - h / 2];
-        const write = (buffer, [a, b]) => device.queue.writeBuffer(buffer, 0, new Float32Array([a, b, w, h, zero, one, half(inner), half(f(1 - inner)), slope(-one, h), slope(zero, outerQuad), outerQuad, f(h / w), scale, smoothness, pathShape ? 1 : 0]));
-        const next = [columns, rows, ...centre, w, h, zero, one, scale, pathShape?.key].join();
+      encode(encoder, {bounds: [x, y, w, h], zero, one, extent = zero, scale, target: atlas, origin: [ox, oy], previous = null, smoothness = 0, path: pathShape = null, imageClip = false, gradientBlur = false, halfPath = false}) {
+        const margin = gradientBlur ? MARGIN : 0;
+        const imageLeft = Math.floor(x - extent), imageTop = Math.floor(y - extent), width = Math.round((Math.ceil(x + w + extent) - imageLeft) * scale), height = Math.round((Math.ceil(y + h + extent) - imageTop) * scale);
+        const left = imageLeft - margin / scale, top = imageTop - margin / scale, columns = width + 2 * margin, rows = height + 2 * margin;
+        const inner = f(-one / (zero - one)), outerQuad = f(h + 2 * f(zero)), centre = [left - x - w / 2, top - y - h / 2], inset = insetIn(f(h / 2), outerQuad);
+        const clip = imageClip ? [(x - zero - left) * scale, (x + w + zero - left) * scale] : [0, columns];
+        const write = (buffer, [a, b]) => device.queue.writeBuffer(buffer, 0, new Float32Array([a, b, w, h, zero, one, half(inner), half(f(1 - inner)), slope(-one, h), slope(zero, outerQuad), outerQuad, f(h / w), scale, smoothness, pathShape ? 1 : 0, 0, columns, rows, radiusIn(f(h / 2), h), radiusIn(f(h / 2), outerQuad), inset, 0, ...clip]));
+        const next = [columns, rows, ...centre, w, h, zero, one, scale, pathShape?.key, gradientBlur, halfPath].join();
         if (next !== key) {
           key = next;
           if (image?.width !== columns || image?.height !== rows) { image?.destroy(); image = device.createTexture({size: [columns, rows], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC}); }
-          if (pathShape) (path ??= paths()).encode(encoder, {image, bounds: [x, y, w, h], zero, one, scale, at: [Math.round(left * scale), Math.round(top * scale)], local: pathShape.local, alphas: [half(inner), half(f(1 - inner))]});
+          if (pathShape) (path ??= paths()).encode(encoder, {image, bounds: [x, y, w, h], zero, one, scale, at: [Math.round(left * scale), Math.round(top * scale)], local: pathShape.local, halfPath, alphas: [half(inner), half(f(1 - inner))]});
           else {
-            const p = encoder.beginRenderPass({colorAttachments: [{view: image.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
             write(imageU, centre);
+            if (ramps?.[0].width !== columns || ramps?.[0].height !== rows) {
+              ramps?.forEach((t) => t.destroy());
+              ramps = [0, 1].map(() => device.createTexture({size: [columns, rows], format: 'r16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING}));
+            }
+            const uniforms = device.createBindGroup({layout: rampPipe.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: imageU}}]});
+            ramps.forEach((t, k) => {
+              const r = encoder.beginRenderPass({colorAttachments: [{view: t.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
+              r.setPipeline(rampPipe); r.setBindGroup(0, uniforms);
+              if (k && inset < .5) { r.draw(10, 1, 4, 1); r.draw(4, 1, 14, 1); } else r.draw(4, 1, 0, k);
+              r.end();
+            });
+            const p = encoder.beginRenderPass({colorAttachments: [{view: image.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
             p.setPipeline(encodePipe);
-            p.setBindGroup(0, device.createBindGroup({layout: encodePipe.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: imageU}}]}));
+            p.setBindGroup(0, device.createBindGroup({layout: encodePipe.getBindGroupLayout(0), entries: ramps.map((t, k) => ({binding: 3 + k, resource: t.createView()}))}));
             p.draw(4);
             p.end();
+          }
+          if (gradientBlur) {
+            const {blur, gradient, sampler, uniforms} = blurs();
+            if (fields?.[0].width !== columns || fields?.[0].height !== rows) {
+              fields?.forEach((t) => t.destroy());
+              fields = ['r16float', 'r16float', 'rg16float'].map((format) => device.createTexture({size: [columns, rows], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC}));
+            }
+            const pass = (pipe, target, entries) => {
+              const r = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
+              r.setPipeline(pipe); r.setBindGroup(0, device.createBindGroup({layout: pipe.getBindGroupLayout(0), entries})); r.draw(4); r.end();
+            };
+            [image, fields[0]].forEach((t, k) => pass(blur, fields[k], [{binding: 5, resource: t.createView()}, {binding: 6, resource: sampler}, {binding: 7, resource: {buffer: uniforms[k]}}]));
+            pass(gradient, fields[2], [{binding: 1, resource: image.createView()}, {binding: 5, resource: fields[1].createView()}]);
           }
         }
         const fromX = Math.round(left * scale) - ox, fromY = Math.round(top * scale) - oy;
         write(decodeU, [fromX, fromY]);
-        const pipe = previous ? unionPipe : decodePipe, entries = [{binding: 0, resource: {buffer: decodeU}}, {binding: 1, resource: image.createView()}];
+        const pipe = gradientBlur ? (previous ? blurs().union : blurs().decode) : previous ? unionPipe : decodePipe, entries = [{binding: 0, resource: {buffer: decodeU}}, {binding: 1, resource: image.createView()}];
         if (previous) entries.push({binding: 2, resource: previous.createView()});
+        if (gradientBlur) entries.push({binding: 8, resource: fields[2].createView()});
         const p = encoder.beginRenderPass({colorAttachments: [{view: atlas.createView(), loadOp: previous ? 'load' : 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
         p.setPipeline(pipe);
         p.setBindGroup(0, device.createBindGroup({layout: pipe.getBindGroupLayout(0), entries}));
-        p.setScissorRect(Math.max(0, fromX), Math.max(0, fromY), Math.min(atlas.width - Math.max(0, fromX), columns + Math.min(0, fromX)), Math.min(atlas.height - Math.max(0, fromY), rows + Math.min(0, fromY)));
+        const sx = fromX + margin, sy = fromY + margin;
+        p.setScissorRect(Math.max(0, sx), Math.max(0, sy), Math.min(atlas.width - Math.max(0, sx), width + Math.min(0, sx)), Math.min(atlas.height - Math.max(0, sy), height + Math.min(0, sy)));
         p.draw(4);
         p.end();
       },
-      destroy() { image?.destroy(); imageU.destroy(); decodeU.destroy(); path?.destroy(); },
+      destroy() { image?.destroy(); ramps?.forEach((t) => t.destroy()); fields?.forEach((t) => t.destroy()); imageU.destroy(); decodeU.destroy(); path?.destroy(); },
     };
   };
 }
@@ -193,10 +300,11 @@ function pathProducer(device) {
   const draw = (vertex, fragment, operation, primitive) => device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: vertex},
     fragment: {module, entryPoint: fragment, targets: [{...half16, blend: {color: blend(operation), alpha: blend(operation)}, writeMask: GPUColorWrite.RED}]}, primitive});
   const strip = {topology: 'triangle-strip', stripIndexFormat: 'uint16'}, fan = {topology: 'triangle-list', frontFace: 'cw'};
-  const lines = [draw('distanceVertex', 'distanceFragment', 'max', strip), draw('interiorVertex', 'interiorFragment', 'add', fan)];
-  const curves = [draw('curveVertex', 'distanceFragment', 'max', strip), draw('curveInteriorVertex', 'interiorFragment', 'add', fan)];
+  const passes = (suffix) => ({lines: [draw('distanceVertex', 'distanceFragment' + suffix, 'max', strip), draw('interiorVertex', 'interiorFragment', 'add', fan)],
+    curves: [draw('curveVertex', 'distanceFragment' + suffix, 'max', strip), draw('curveInteriorVertex', 'interiorFragment', 'add', fan)],
+    inner: full('resolveInner' + suffix, 'r16float'), outer: full('resolveOuter' + suffix, 'rgba16float')});
   const full = (entryPoint, format) => device.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: 'full'}, fragment: {module, entryPoint, targets: [{format}]}, primitive: {topology: 'triangle-strip'}});
-  const innerPipe = full('resolveInner', 'r16float'), outerPipe = full('resolveOuter', 'rgba16float');
+  const versions = [null, null], version = (half) => (versions[+half] ??= passes(half ? 'Half' : ''));
   const indices = (n, of) => { const a = new Uint16Array(Math.ceil(n / 2) * 2); for (let i = 0; i < n; i++) a[i] = of(i); const b = device.createBuffer({size: a.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST}); device.queue.writeBuffer(b, 0, a); return b; };
   const stripB = indices(64, (i) => i % 5 === 4 ? 0xffff : 4 * Math.floor(i / 5) + [1, 0, 2, 3][i % 5]), fanB = indices(63, (i) => 4 * Math.floor(i / 3) + [1, 0, 2][i % 3]);
   return () => {
@@ -204,10 +312,11 @@ function pathProducer(device) {
     let pointsB = null, accumulator = null, innerR = null;
     const texture = (size) => device.createTexture({size, format: 'r16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
     return {
-      encode(encoder, {image, bounds: [x, y, w, h], zero, one, scale, at, local, alphas}) {
+      encode(encoder, {image, bounds: [x, y, w, h], zero, one, scale, at, local, alphas, halfPath = false}) {
         const ranges = [f(f(-one) * scale), f(f(zero) * scale)], reach = ranges[1];
-        const o = [Math.floor(x * scale - reach) - 1, Math.floor(y * scale - reach) - 1];
-        const region = [Math.ceil((x + w) * scale + reach) - o[0] + 1, Math.ceil((y + h) * scale + reach) - o[1] + 1], size = region.map((v) => Math.ceil(v / 32) * 32);
+        const edge = halfPath ? 2 : 1, {lines, curves, inner: innerPipe, outer: outerPipe} = version(halfPath);
+        const o = [Math.floor(x * scale - reach) - edge, Math.floor(y * scale - reach) - edge];
+        const region = [Math.ceil((x + w) * scale + reach) - o[0] + edge, Math.ceil((y + h) * scale + reach) - o[1] + edge], size = region.map((v) => Math.ceil(v / 32) * 32);
         if (accumulator?.width !== size[0] || accumulator?.height !== size[1]) { accumulator?.destroy(); innerR?.destroy(); accumulator = texture(size); innerR = texture(size); }
         const {contours, segments, at: [bx, by], k: [kx, ky]} = local, m = [f(kx * scale), f(ky * scale)], t = [f(bx * scale - o[0]), f(by * scale - o[1])];
         const place = (v, axis) => f(f(v) * m[axis] + t[axis]);

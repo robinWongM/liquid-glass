@@ -46,8 +46,16 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npm stage publish .
+      - name: Stage the package
+        run: |
+          # npm requires a tag for prereleases. Keep the default tag checks on stable versions.
+          args=()
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then args+=(--tag next); fi
+          npm stage publish . "${args[@]}"
       - name: GitHub Release
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          args=(--verify-tag --title "$GITHUB_REF_NAME" --generate-notes)
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
         env:
           GH_TOKEN: ${{ github.token }}

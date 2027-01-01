@@ -1,5 +1,5 @@
 import {materialShaderVertexUV} from './material/shader.ts';
-import {LANE} from './material/host.ts';
+import {LANE, MATERIAL_UNIFORM_BYTES} from './material/host.ts';
 import {IOS26_5} from './platform/ios26_5.ts';
 import {DOWNSAMPLE_WGSL} from './material/downsample.ts';
 import {createSDFEncoder, prepareSDFPipelines} from './sdf/producer.ts';
@@ -11,19 +11,26 @@ import {createContentsSDF} from './sdf/contents.js';
 import {createSDFGaussian} from './render/sdfGaussian.js';
 import {createAnalyticGlass} from './sdf/analyticShader.ts';
 import {analyticAxes, analyticPrefix, analyticDrawGeometry, ANALYTIC_DRAWS} from './sdf/analytic.ts';
-import {rimRecipe, packKeyFill, createRimPipelines} from './material/highlight.ts';
+import {rimRecipe, packKeyFill, packDiffuse, createRimPipelines} from './material/highlight.ts';
 import {yccMatrix, quantizeMatrix} from './material/colour.ts';
 import {createLumaPipelines, lumaUniform, lumaDispatch, lumaRegion} from './material/luma.ts';
 import {backdropDomain} from './material/backdrop.ts';
 import {blueNoise32} from './blueNoise.js';
 
+const gaussianReach = (opacity) => opacity >= .505 ? 1.598989898989899 + .10101010101010102 * opacity
+  : opacity <= .005 ? 0 : Math.max(0, 1.65 + .3 * Math.log(2 * (opacity - .005)));
+
 export function glassShortSide(surfaces, dpr) {
   const largest = surfaces.reduce((a, b) => (b.rect.w * b.rect.h > a.rect.w * a.rect.h ? b : a));
   return Math.min(largest.rect.w, largest.rect.h) / dpr;
 }
-const sceneSurfaces = (surfaces, dpr) => surfaces.map(({rect: r, radius, bottomRadius, cornerStyle}) => ({
-  rect: [(r.x + r.w / 2) / dpr, (r.y + r.h / 2) / dpr, r.w / dpr, r.h / dpr], cornerStyle, cornerRadius: Math.min(radius, r.w / dpr / 2, r.h / dpr / 2), splitUnion: true,
-  ...(bottomRadius !== undefined ? {bottomCornerRadius: Math.min(bottomRadius, r.w / dpr / 2, r.h / dpr / 2)} : null)}));
+const sceneSurfaces = (surfaces, dpr) => surfaces.map(({rect: r, radius, bottomRadius, cornerStyle, member}) => {
+  const scale = member?.g?.lens?.localScale;
+  const w = r.w / dpr / (scale?.[0] ?? 1), h = r.h / dpr / (scale?.[1] ?? 1);
+  return {rect: [(r.x + r.w / 2) / dpr, (r.y + r.h / 2) / dpr, w, h], cornerStyle, scale,
+    cornerRadius: scale ? Math.min(w, h) / 2 : Math.min(radius, w / 2, h / 2), splitUnion: true,
+    ...(bottomRadius !== undefined ? {bottomCornerRadius: Math.min(bottomRadius, w / 2, h / 2)} : null)};
+});
 const smoothness = (spacing) => spacing ?? 8;
 
 const columnsOf = (m) => new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)]));
@@ -36,13 +43,13 @@ const textOverlaysOf = new WeakMap();
 const TEXT_OVERLAYS = (platform) => { let o = textOverlaysOf.get(platform); if (!o) textOverlaysOf.set(platform, o = textOverlays(platform.highlight.text)); return o; };
 
 const highlightRecipes = new WeakMap();
-function highlightRecipe(entries, platform) {
+function highlightRecipe(entries, platform, variant) {
   let cache = highlightRecipes.get(platform);
   if (!cache) highlightRecipes.set(platform, cache = new Map());
-  const key = JSON.stringify(entries);
+  const own = variant === 'clear' && platform.highlight.variants?.clear, key = own ? `clear ${JSON.stringify(entries)}` : JSON.stringify(entries);
   let r = cache.get(key);
   if (!r) {
-    r = rimRecipe(entries, platform);
+    r = rimRecipe(entries, platform, own ? 'clear' : 'regular');
     if (cache.size > 64) cache.clear();
     cache.set(key, r);
   }
@@ -70,6 +77,17 @@ struct Params { candidate: vec4f, sourceOrigin: vec2f, size: vec2f, clip: vec4f,
   let hi = (p.clip.zw - 0.5) * inv;
   if (f == 1.0) { return textureSampleLevel(source, smp, clamp(uv, lo, hi), 0); }
   if (f == 2.0) { return textureSampleLevel(source, smp, clamp(uv, lo, hi), 0); }
+  if (f == 8.0) {
+    let q = array<vec2f, 4>(vec2f(1, 1), vec2f(3, 1), vec2f(1, 3), vec2f(3, 3));
+    let sgn = array<vec2f, 4>(vec2f(1, 1), vec2f(1, -1), vec2f(-1, 1), vec2f(-1, -1));
+    var box = vec4f(0);
+    for (var g = 0u; g < 4u; g++) {
+      for (var k = 0u; k < 4u; k++) {
+        box = fma(textureSampleLevel(source, smp, clamp(uv + q[k] * sgn[g] * inv, lo, hi), 0), vec4f(0.0625), box);
+      }
+    }
+    return box;
+  }
   var sum = vec4f(0);
   for (var k = 0u; k < 4u; k++) {
     let o = vec2f(f32(k & 1u) * 2.0 - 1.0, 1.0 - f32(k >> 1u) * 2.0) * inv;
@@ -176,7 +194,8 @@ function analyticDraws({surface: {rect: r, radius, cornerStyle}, dpr, material, 
   const effect = material.outputSDFEffect, w = r.w / dpr, h = r.h / dpr;
   const padding = outputPadding({minimum: effect.minimum, maximum: effect.range.upper, effectOffset: effect.inset, smoothness, gaussianRadius: 0, gaussianPaddingScale: Math.fround(2.8)});
   const entry = {rect: [0, 0, w, h], radius: Math.fround(Math.max(Math.fround(0.01), Math.min(radius, w / 2, h / 2))), curve: cornerStyle,
-    wrapperScalars: {...padding, nestedScalar: Math.fround(material.gradientOvalization), outerInputs: material.analyticWrapperOuterInputs}};
+    wrapperScalars: {...padding, nestedScalar: Math.fround(material.gradientOvalization), outerInputs: material.analyticWrapperOuterInputs,
+      outset: material.inputs.inputKeyFillHighlightEffectOffset ? Math.fround(-Math.fround(Math.fround(dpr) * Math.fround(material.inputs.inputKeyFillHighlightEffectOffset))) : 0}};
   const axes = analyticAxes(entry), transform = [dpr, 0, 0, 0, 0, dpr, 0, 0, 0, 0, 1, 0, r.x, r.y, 0, 1];
   return ANALYTIC_DRAWS[axes.four ? 'four' : 'six'].map(([mode, table, indexCount]) => ({mode, prefix: analyticPrefix(entry, mode, axes),
     geometry: analyticDrawGeometry(axes.axes, {transform, source, table, indexCount})}));
@@ -236,7 +255,8 @@ fn q8(v: vec4f) -> vec4f { return round(clamp(v, vec4f(0.0), vec4f(1.0)) * 255.0
 @fragment fn fsClip(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let i = vec2i(pos.xy);
   let p = textureLoad(own, i + vec2i(t.sdfAt.xy), 0);
-  let cov = select(clamp(0.5 - p.x / clamp(fwidth(p.x), 0.00009999999747378752, 1.0), 0.0, 1.0) * p.w, 0.0, p.x > 1.0);
+  let d = p.x + t.sdfAt.z;
+  let cov = select(clamp(0.5 - d / clamp(fwidth(d), 0.00009999999747378752, 1.0), 0.0, 1.0) * p.w, 0.0, d > 1.0);
   return textureLoad(group, i, 0) * q8(vec4f(cov)).a;
 }
 @fragment fn fsOver(@builtin(position) pos: vec4f) -> @location(0) vec4f {
@@ -305,13 +325,15 @@ export async function createRegularGlassRenderer(device) {
     return s.lodU;
   };
   const contentsSDF = createContentsSDF(device), gaussianSlot = createSDFGaussian(device);
-  function encodeField(encoder, {surfaces, scene, target, previous, encoder: mesh, contents, material, spacing, dpr}) {
+  function encodeField(encoder, {surfaces, scene, target, previous, encoder: mesh, contents, material, spacing, dpr, unionReach = null, imageClip = false, gradientBlur = false, halfPath = false}) {
     for (let i = 0, started = false; i < surfaces.length; started = true) {
       if (started) encoder.copyTextureToTexture({texture: target}, {texture: previous}, scene.size);
       if (surfaces[i].contents !== null && surfaces[i].contents !== undefined) {
         const {rect: r, contents: reach} = surfaces[i];
-        (contents[i] ??= contentsSDF()).encode(encoder, {bounds: [r.x / dpr, r.y / dpr, r.w / dpr, r.h / dpr], zero: Math.max(material.outputSDFEffect.range.upper, smoothness(spacing), reach), one: Math.min(material.outputSDFEffect.range.lower, 0),
-          scale: dpr, target, origin: scene.origin, previous: started ? previous : null, smoothness: Math.fround(smoothness(spacing)), path: surfaces[i].path ?? null});
+        const upper = material.outputSDFEffect.range.upper, extent = Math.max(upper, smoothness(spacing), reach);
+        const zero = extent + (unionReach ?? 0);
+        (contents[i] ??= contentsSDF()).encode(encoder, {bounds: [r.x / dpr, r.y / dpr, r.w / dpr, r.h / dpr], zero, extent, one: Math.min(material.outputSDFEffect.range.lower, 0),
+          scale: dpr, target, origin: scene.origin, previous: started ? previous : null, smoothness: Math.fround(smoothness(spacing)), path: surfaces[i].path ?? null, imageClip, gradientBlur, halfPath});
         i++;
       } else {
         let j = i;
@@ -323,8 +345,8 @@ export async function createRegularGlassRenderer(device) {
   }
 
   function createSlot() {
-    return {key: '', backdropU: uniform(64), downsampleU: [uniform(32), uniform(32), uniform(32)], materialU: uniform(384), quadU: uniform(80), source: null, sdf: null, sdfPrev: null, sdfEncoder: null,
-      hlVertices: device.createBuffer({size: 192, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}), hlVertexU: uniform(80), hlU: uniform(368), hlU2: uniform(368),
+    return {key: '', backdropU: uniform(64), downsampleU: [uniform(32), uniform(32), uniform(32)], materialU: uniform(MATERIAL_UNIFORM_BYTES), quadU: uniform(80), source: null, sdf: null, sdfPrev: null, sdfEncoder: null,
+      hlVertices: device.createBuffer({size: 192, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}), hlVertexU: uniform(80), hlU: uniform(400), hlU2: uniform(400),
       hlKey: '', snapshot: null, tintUs: [], tintSnap: null, tintSdf: [],
       lumaU: uniform(32), lumaPartial: null, lumaOut: device.createBuffer({size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC}),
       lumaRead: device.createBuffer({size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST}), lumaMapping: false, lumaCopied: false};
@@ -375,19 +397,34 @@ export async function createRegularGlassRenderer(device) {
       while (s.tintSdf.length < ownTints) s.tintSdf.push({encoder: createSDFEncoder(device, sdfPipelines), key: '', sdf: null, prev: null});
       return Promise.resolve();
     },
-    /** @param encoder @param o.id @param o.backdrop @param o.target @param o.rect @param o.surfaces @param o.spacing @param o.gaussian @param o.materialSize @param o.materialProgress @param o.materialFrom @param o.materialSplit @param o.dpr @param o.variant @param o.scissor @param o.sampleClip @param o.tracks @param o.outputs @param o.layoutShortSide */
-    encode(encoder, {platform = IOS26_5, id, backdrop, target, rect, surfaces, spacing = null, gaussian = 0, materialSize = null, materialProgress = 1, materialFrom = null, materialSplit = null, lens = null, dpr, scheme, variant = 'regular', luminance = null, materialComposite = null, pocket = null, scissor, sampleClip = null, materialPath = 'T', tracks = null, layoutShortSide = null, noLuminance = false, outputs = null}) {
+    /** @param encoder @param o.id @param o.backdrop @param o.target @param o.rect @param o.surfaces @param o.spacing @param o.gaussian @param o.materialSize @param o.materialProgress @param o.materialFrom @param o.materialFill @param o.materialPane @param o.masked @param o.materialSplit @param o.dpr @param o.variant @param o.scissor @param o.sampleClip @param o.tracks @param o.unfilteredLuma @param o.outputs @param o.oneSize @param o.unionCapture @param o.hardBar @param o.layoutShortSide */
+    encode(encoder, {platform = IOS26_5, id, backdrop, target, rect, surfaces, spacing = null, gaussian = 0, materialSize = null, materialProgress = 1, materialFrom = null, materialSplit = null, materialPane = null, materialFill = null, masked = false, lens = null, dpr, displayScale = dpr, scheme, variant = 'regular', luminance = null, materialComposite = null, pocket = null, scissor, sampleClip = null, materialPath = 'T', tracks = null, layoutShortSide = null, oneSize = false, noLuminance = false, unfilteredLuma = false, outputs = null, hardBar = false, unionCapture = null}) {
       const a = glassAllocation(rect, dpr);
       const [W, H] = [target.width, target.height];
       const widthPt = materialSize ? materialSize[0] : rect.w / dpr, heightPt = materialSize ? materialSize[1] : rect.h / dpr;
       const shortSide = materialSize ? Math.min(...materialSize) : glassShortSide(surfaces, dpr);
       const tracksLuma = variant !== 'clear' && variant !== 'lens' && variant !== 'text' && (tracks ?? shortSide <= platform.luminance.tracksUpTo);
-      const k = variant === 'clear' ? 1 / CLEAR_BACKDROP_SCALE : variant === 'lens' ? 1 : 4;
-      const recipe = {width: widthPt, height: heightPt, shapes: materialSize ? [materialSize] : surfaces.filter((s) => !s.member?.g?.shapeOnly).map(({rect: r}) => [r.w / dpr, r.h / dpr]), progress: materialProgress, from: materialFrom, split: materialSplit, lens, dpr, scheme, variant, luminance: tracksLuma ? luminance : null, materialComposite: tracksLuma ? materialComposite : null,
-        frost: pocket && tracksLuma ? pocket.frost : 0, pocketFill: pocket && tracksLuma ? pocket.fill : null, extent: [a.w, a.h], sourceScale: 1 / k, sdfUVTransform: [1, 1, 0, 0],
+      let k = variant === 'clear' ? 1 / CLEAR_BACKDROP_SCALE : variant === 'lens' ? 1 : 4;
+      const sizes = surfaces.filter((s) => !s.member?.g?.shapeOnly).map(({rect: r}) => [r.w / dpr, r.h / dpr]);
+      const recipe = {width: widthPt, height: heightPt, shapes: materialSize ? [materialSize] : sizes.length > 1 && oneSize ? [sizes.reduce((m, v) => (v[0] * v[1] > m[0] * m[1] ? v : m))] : sizes, progress: materialProgress, from: materialFrom, split: materialSplit, pane: materialPane, ...(materialFill ? {fill: materialFill} : null), masked, lens, dpr, displayScale, scheme, variant, luminance: tracksLuma ? luminance : null, materialComposite: tracksLuma ? materialComposite : null,
+        frost: hardBar ? 2 : pocket && tracksLuma ? pocket.frost : 0, pocketFill: pocket && tracksLuma ? pocket.fill : null, extent: [a.w, a.h], sourceScale: 1 / k, sdfUVTransform: [1, 1, 0, 0],
         optionsDistance: materialSize ? null : layoutShortSide, noLuminance, outputs: tracksLuma && !materialSize && materialProgress === 1 && !materialSplit ? outputs : null, platform};
+      if (variant === 'regular' && recipe.frost === 1 && platform.pocket.captureScale) { k = 1 / platform.pocket.captureScale; recipe.sourceScale = platform.pocket.captureScale; }
+      if (variant === 'regular' && platform.backdropScale) { k = 1 / platform.backdropScale(regularGlassMaterial({...recipe, sourceSize: [1, 1], sourceUVTransform: [1, 1, 0, 0]}).inputs, displayScale); recipe.sourceScale = 1 / k; }
+      if (variant === 'regular' && hardBar) { k = 1 / platform.pocket.hardBar.captureScale; recipe.sourceScale = platform.pocket.hardBar.captureScale; }
       const pre = regularGlassMaterial({...recipe, sourceSize: [1, 1], sourceUVTransform: [1, 1, 0, 0]});
-      const domain = backdropDomain({rect, dpr, target: [W, H], sourceScale: 1 / k, margin: Math.fround(pre.domainMaterial.backdropProviderMargin.value), blur: pre.domainMaterial.backdropBlurContribution});
+      let captured = rect;
+      if (platform.backdropFromShapes) {
+        const e = surfaces.filter((v) => v.contents !== null && v.contents !== undefined).map(({rect: r, contents: c}) => {
+          const out = Math.max(pre.outputSDFEffect.range.upper, smoothness(spacing), c), at = (v, d) => Math[d < 0 ? 'floor' : 'ceil'](v / dpr + d * out) * dpr;
+          return [at(r.x, -1), at(r.y, -1), at(r.x + r.w, 1), at(r.y + r.h, 1)];
+        });
+        const x = Math.min(rect.x, ...e.map((v) => v[0])), y = Math.min(rect.y, ...e.map((v) => v[1]));
+        captured = {x, y, w: Math.max(rect.x + rect.w, ...e.map((v) => v[2])) - x, h: Math.max(rect.y + rect.h, ...e.map((v) => v[3])) - y};
+      }
+      if (unionCapture) captured = unionCapture.rect;
+      const own = (unionCapture ? regularGlassMaterial({...recipe, width: unionCapture.size[0], height: unionCapture.size[1], shapes: [unionCapture.size], sourceSize: [1, 1], sourceUVTransform: [1, 1, 0, 0]}) : pre).domainMaterial.backdropBlurContribution, least0 = (v) => Math.max(0, v), blur = {...own, shadow: least0(own.shadow), bleed: least0(own.bleed), radius: least0(own.radius), range: own.range?.map(least0)};
+      const domain = backdropDomain({rect: captured, dpr, target: [W, H], sourceScale: 1 / k, margin: Math.fround(pre.domainMaterial.backdropProviderMargin.value), blur, edges: unionCapture ? 'shared' : platform.backdropFromShapes ? noLuminance ? 'centred' : 'whole' : undefined});
       if (!domain) { const off = slots.get(id); if (off) off.alloc = null; return null; }
       const [cx, cy, cw, ch] = domain.candidateBounds, [sx, sy, lw, lh] = domain.sourceBounds;
       const sw = Math.ceil(lw / 64) * 64, sh = Math.ceil(lh / 64) * 64;
@@ -396,10 +433,9 @@ export async function createRegularGlassRenderer(device) {
       while (s.downsampleU.length < levels - 1) s.downsampleU.push(uniform(32));
       if (!s.sdfEncoder) throw new Error('prepare() the glass before encode()');
 
-      const material = regularGlassMaterial({...recipe, sourceSize: [sw, sh],
+      const half = variant !== 'lens' && domain.baseLevel > 0 && levels > 1;
+      const material = regularGlassMaterial({...recipe, ...(half ? {sourceScale: recipe.sourceScale / 2} : null), sourceSize: half ? [sw / 2, sh / 2] : [sw, sh],
         sourceUVTransform: [a.w / k / sw, a.h / k / sh, (a.x / k - sx) / sw, (a.y / k - sy) / sh]});
-      const injected = globalThis.__glassMaterialFields ?? null;
-      if (injected) material.uniform = packMaterial(material.fields, {width: a.w, height: a.h, sourceUVTransform: [a.w / k / sw, a.h / k / sh, (a.x / k - sx) / sw, (a.y / k - sy) / sh], sdfUVTransform: [1, 1, 0, 0]}, injected);
       const [c0, c1, c2, c3] = sampleClip ?? [0, 0, W, H];
       device.queue.writeBuffer(s.backdropU, 0, new Float32Array([cx, cy, cw, ch, sx, sy, W, H, c0, c1, c2, c3, k, 0, 0, 0]));
       for (let l = 1; l < levels; l++) device.queue.writeBuffer(s.downsampleU[l - 1], 0, new Float32Array([0, 2 ** (l - 1) / sw, 2 ** (l - 1) / sh, 0, 0, 0, 1, 1]));
@@ -422,8 +458,10 @@ export async function createRegularGlassRenderer(device) {
           p.setBindGroup(0, bind(downsamplePipe, [s.source.createView({baseMipLevel: l - 1, mipLevelCount: 1}), {buffer: s.downsampleU[l - 1]}, linear]));
           p.draw(3);
         });
-      const lumaLevel = levels - 1;
-      const region = lumaRegion([0, 0, lw, lh], lumaLevel);
+      const lumaLevel = unfilteredLuma ? 0 : levels - 1;
+      const lumaX = Math.max(0, -sx), lumaY = Math.max(0, -sy);
+      const region = lumaRegion(unfilteredLuma ? [cx - sx, cy - sy, cw, ch] : !platform.luminance.clipToScreen ? [0, 0, lw, lh] :
+        [lumaX, lumaY, Math.min(lw, Math.floor(W / k) - sx) - lumaX, Math.min(lh, Math.floor(H / k) - sy) - lumaY].map((v) => Math.max(0, v)), lumaLevel);
       if (tracksLuma && region.bounds[0] > region.origin[0] && region.bounds[1] > region.origin[1]) {
         const dispatch = lumaDispatch(region.origin, region.bounds);
         const bytes = Math.max(1, dispatch.threadGroupCount) * 16;
@@ -448,6 +486,8 @@ export async function createRegularGlassRenderer(device) {
         }
       }
       s.alloc = a;
+      const separateLens = materialSplit?.buttonReturn === 'interrupted';
+      if (materialSplit?.buttonReturn) material.gradientOvalization = 0;
       s.material = material; s.spacing = spacing;
       s.scene = {unionSmoothness: smoothness(spacing), gaussianRadius: gaussian > 0 ? gaussian : 0, gradientOvalization: material.gradientOvalization, outputSDFEffect: material.outputSDFEffect,
         size: [a.w, a.h], origin: [a.x, a.y], scissor: [0, 0, a.w, a.h], renderScale: dpr, screenCenter: [0, 0]};
@@ -457,31 +497,53 @@ export async function createRegularGlassRenderer(device) {
       const rawW = Math.ceil((Math.max(...surfaces.map((e) => e.rect.x + e.rect.w + padding)) + 1 - ox) / 64) * 64;
       const rawH = Math.ceil((Math.max(...surfaces.map((e) => e.rect.y + e.rect.h + padding)) + 1 + 8 * dpr - oy) / 64) * 64;
       if (s.rawKey !== `${rawW}x${rawH}`) {
-        retire(s.sdfRaw, s.sdfPrev);
+        retire(s.sdfRaw, s.sdfPrev, s.sdfLens);
+        s.sdfLens = null;
         s.sdfRaw = device.createTexture({size: [rawW, rawH], format: 'rgba16float', usage});
         s.sdfPrev = device.createTexture({size: [rawW, rawH], format: 'rgba16float', usage});
         s.rawKey = `${rawW}x${rawH}`;
       }
-      const f = Math.fround, inset = Math.trunc(dpr * f(unblurred - f(smoothness(spacing) + 1)));
+      if (!separateLens && s.lensEncoder) {
+        retire(s.sdfLens, s.lensEncoder);
+        s.sdfLens = s.lensEncoder = null;
+      }
+      const f = Math.fround, inset = (offset) => Math.trunc(dpr * f(f(unblurred - f(smoothness(spacing) + 1)) + offset));
       const zero = (e) => Math.max(material.outputSDFEffect.range.upper, smoothness(spacing), e.contents);
       const layer = (axis) => Math.min(axis ? rect.y : rect.x, ...surfaces.filter((e) => e.contents !== null && e.contents !== undefined).map((e) => Math.floor((axis ? e.rect.y : e.rect.x) / dpr - zero(e)) * dpr));
-      s.maskOrigin = [layer(0), layer(1)].map((v) => Math.floor(f(f(v - dpr * unblurred) + 0.5)) + inset);
+      s.maskOrigin = (offset) => [layer(0), layer(1)].map((v) => Math.max(0, Math.floor(f(f(v - dpr * unblurred) + 0.5)) + inset(offset)));
       const fromX = Math.max(0, a.x - ox), fromY = Math.max(0, a.y - oy), toX = Math.max(0, ox - a.x), toY = Math.max(0, oy - a.y);
-      const fieldKey = JSON.stringify([rawW, rawH, a.w, a.h, fromX, fromY, toX, toY, dpr, gaussian, spacing, material.outputSDFEffect, material.gradientOvalization,
+      const fieldKey = JSON.stringify([rawW, rawH, a.w, a.h, fromX, fromY, toX, toY, dpr, gaussian, spacing, material.outputSDFEffect,
+        separateLens ? [0, platform.ovalization] : material.gradientOvalization,
         surfaces.map((e) => [e.rect.x - ox, e.rect.y - oy, e.rect.w, e.rect.h, e.radius, e.cornerStyle, e.bottomRadius ?? null, e.contents ?? null,
           e.contents !== null && e.contents !== undefined ? [e.rect.x, e.rect.y] : null, e.path?.key ?? null])]);
       if (s.fieldKey !== fieldKey || s.fieldTextures !== s.sdf || s.fieldRaw !== s.sdfRaw) {
-        encodeField(encoder, {surfaces, scene: {...s.scene, size: [rawW, rawH], origin: [ox, oy], scissor: [0, 0, rawW, rawH], rootProjectionReference: true}, target: s.sdfRaw, previous: s.sdfPrev,
-          encoder: s.sdfEncoder, contents: (s.contents ??= []), material, spacing, dpr});
+        const scene = {...s.scene, size: [rawW, rawH], origin: [ox, oy], scissor: [0, 0, rawW, rawH], rootProjectionReference: true};
+        const field = {surfaces, previous: s.sdfPrev, contents: (s.contents ??= []), material, spacing, dpr,
+          unionReach: (s.unionReach = surfaces.length > 1 ? platform.contentsUnionReach ?? null : null),
+          imageClip: (s.imageClip = !!platform.contentsImageClip), gradientBlur: (s.gradientBlur = !!platform.contentsGradientBlur), halfPath: (s.halfPath = !!platform.contentsHalfPath)};
+        encodeField(encoder, {...field, scene, target: s.sdfRaw, encoder: s.sdfEncoder});
         if (gaussian > 0) (s.gaussian ??= gaussianSlot()).encode(encoder, s.sdfRaw, gaussian, dpr);
         encoder.beginRenderPass({colorAttachments: [{view: s.sdf.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]}).end();
         encoder.copyTextureToTexture({texture: s.sdfRaw, origin: [fromX, fromY]}, {texture: s.sdf, origin: [toX, toY]}, [Math.min(rawW - fromX, a.w - toX), Math.min(rawH - fromY, a.h - toY)]);
+        if (separateLens) {
+          s.sdfLens ??= device.createTexture({size: scene.size, format: 'rgba16float', usage});
+          s.lensEncoder ??= createSDFEncoder(device, sdfPipelines);
+          encodeField(encoder, {...field, scene: {...scene, gradientOvalization: platform.ovalization}, target: s.sdfLens, encoder: s.lensEncoder});
+          if (gaussian > 0) s.gaussian.encode(encoder, s.sdfLens, gaussian, dpr);
+        }
         s.fieldKey = fieldKey; s.fieldTextures = s.sdf; s.fieldRaw = s.sdfRaw;
       }
-      s.field = {texture: s.sdfRaw, origin: [ox, oy]};
-      const margin = tracksLuma ? 134.4 - pre.domainMaterial.backdropProviderMargin.value : 0, drop = tracksLuma ? [0, 8 * dpr] : [0, 0], at = [sx * k, sy * k], end = [(sx + lw) * k, (sy + lh) * k];
+      s.field = {texture: s.sdfLens ?? s.sdfRaw, origin: [ox, oy]};
+      const small = tracksLuma || (variant === 'regular' && shortSide <= platform.luminance.tracksUpTo), margin = small ? 134.4 - pre.domainMaterial.backdropProviderMargin.value : 0, drop = small ? [0, 8 * dpr] : [0, 0], at = [sx * k, sy * k], end = [(sx + lw) * k, (sy + lh) * k];
       let from = at.map((v, i) => v - margin + drop[i]), to = end.map((v, i) => v + margin + drop[i]);
-      if (variant === 'lens' && lens?.large) {
+      if (platform.materialExtent && variant === 'regular' && !surfaces.some((e) => e.contents !== null && e.contents !== undefined)) {
+        const i = pre.inputs, edge = Math.max(0, -(i.inputKeyFillHighlightEffectOffset ?? 0)), o = i.inputShadowOffset ?? {width: 0, height: 0};
+        const reach = i.inputShadowVibrancyContribution > 0 ? null : gaussianReach(i.inputShadowOpacity) * i.inputShadowRadius;
+        const past = (d) => dpr * Math.max(edge, reach === null ? 0 : reach + d);
+        from = [Math.max(from[0], rect.x - past(-o.width)), Math.max(from[1], rect.y - past(-o.height))];
+        to = [Math.min(to[0], rect.x + rect.w + past(o.width)), Math.min(to[1], rect.y + rect.h + past(o.height))];
+      }
+      if (variant === 'lens' && (lens?.large || pre.inputs.inputRingShadowOpacity > 0)) {
         const o = pre.inputs.inputShadowOffset ?? {width: 0, height: 0}, m = (28 / 3) * dpr;
         const dx = o.width * dpr, dy = o.height * dpr;
         from = [rect.x - m + dx, rect.y - m + dy]; to = [rect.x + rect.w + m + dx, rect.y + rect.h + m + dy];
@@ -489,12 +551,14 @@ export async function createRegularGlassRenderer(device) {
       device.queue.writeBuffer(s.quadU, 0, new Float32Array([...from, ...to, ...from.map((v, i) => (v - at[i]) / k), ...to.map((v, i) => (v - at[i]) / k),
         from[0] - ox, from[1] - oy, to[0] - ox, to[1] - oy, 1 / sw, 1 / sh, 1 / rawW, 1 / rawH, 2 / W, 2 / H, 0, 0]));
       material.uniform[LANE.shadowOffsetX] *= a.w / rawW; material.uniform[LANE.shadowOffsetY] *= a.h / rawH;
+      if (material.uniform[LANE.ios27]) { material.uniform[LANE.ringOffsetX] *= a.w / rawW; material.uniform[LANE.ringOffsetY] *= a.h / rawH; }
       device.queue.writeBuffer(s.materialU, 0, material.uniform);
-      const inline = materialPath === 'A' && surfaces.length === 1 ? regularGlassMaterial({...recipe, sourceSize: [sw, sh], materialBranch: 'analytic-sdf', sourceUVTransform: [1, 1, 0, 0]}) : null;
+      const inline = materialPath === 'A' && surfaces.length === 1 ? regularGlassMaterial({...recipe, ...(half ? {sourceScale: recipe.sourceScale / 2} : null), sourceSize: half ? [sw / 2, sh / 2] : [sw, sh],
+        materialBranch: 'analytic-sdf', sourceUVTransform: [1, 1, 0, 0]}) : null;
       s.inline = !!inline;
       const draws = inline && analyticDraws({surface: surfaces[0], dpr, material: inline, smoothness: smoothness(spacing), source: {dimensions: [sw, sh], origin: [sx, sy], scale: 1 / k}})
         .map(({prefix, geometry: g}) => ({prefix, vertices: g.vertices, indices: g.indices, count: g.count}));
-      const inlineUniform = inline && packMaterial(inline.fields, {width: W, height: H, sourceUVTransform: [1, 1, 0, 0], sdfUVTransform: [1, 1, 0, 0]}, injected);
+      const inlineUniform = inline && packMaterial(inline.fields, {width: W, height: H, sourceUVTransform: [1, 1, 0, 0], sdfUVTransform: [1, 1, 0, 0]});
       pass(target.createView(), (p) => {
         let [sx, sy, sw, sh] = scissor;
         if (!draws) {
@@ -503,15 +567,15 @@ export async function createRegularGlassRenderer(device) {
         }
         if (sw <= 0 || sh <= 0) return;
         p.setScissorRect(sx, sy, sw, sh);
-        if (draws) { (s.analytic ??= analytic.glass()).encode(p, {draws, uniform: inlineUniform, size: [W, H], source: s.source.createView(), sampler: sourceSampler}); return; }
+        if (draws) { (s.analytic ??= analytic.glass()).encode(p, {draws, uniform: inlineUniform, size: [W, H], source: s.source.createView({baseMipLevel: half ? 1 : 0}), sampler: sourceSampler}); return; }
         p.setPipeline(materialPipe);
-        p.setBindGroup(0, bind(materialPipe, [s.source.createView(), sourceSampler, s.sdfRaw.createView(), sdfSampler, {buffer: s.materialU}, {buffer: s.quadU}]));
+        p.setBindGroup(0, bind(materialPipe, [s.source.createView({baseMipLevel: half ? 1 : 0}), sourceSampler, s.sdfRaw.createView(), sdfSampler, {buffer: s.materialU}, {buffer: s.quadU}]));
         p.draw(6);
       }, 'load');
       return material;
     },
     /** @param o.tints */
-    encodeTints(encoder, {id, target, rect, dpr, scissor, tints}) {
+    encodeTints(encoder, {id, target, rect, dpr, scissor, tints, maskOffset = 0}) {
       const s = slots.get(id);
       if (!s?.sdf || !s.alloc) return;
       const a = s.alloc, [W, H] = [target.width, target.height];
@@ -525,13 +589,13 @@ export async function createRegularGlassRenderer(device) {
         s.tintPrev = device.createTexture({size: [a.w, a.h], format: 'rgba8unorm', usage});
         s.tintGroupKey = `${a.w}x${a.h}`;
       }
-      const [gx, gy] = s.maskOrigin.map((v) => v & 1);
+      const [gx, gy] = s.maskOrigin(maskOffset).map((v) => v & 1);
       const size = [x1 - x0, y1 - y0], at = [Math.max(0, x0 - a.x - gx), Math.max(0, y0 - a.y - gy)];
       encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: sharedTintSnap, origin: [x0, y0]}, size);
       tints.forEach(({matrix, own}, k) => {
         const u = new Float32Array(28);
         u.set(matrix, 0);
-        u.set([a.x + gx, a.y + gy, k ? 1 : 0, 0, gx, gy, 0, 0], 20);
+        u.set([a.x + gx, a.y + gy, k ? 1 : 0, 0, gx, gy, maskOffset, 0], 20);
         const tintU = (s.tintUs[k] ??= uniform(112));
         device.queue.writeBuffer(tintU, 0, u);
         let ownSdf = s.sdf;
@@ -543,7 +607,7 @@ export async function createRegularGlassRenderer(device) {
             t.prev = device.createTexture({size: [a.w, a.h], format: 'rgba16float', usage});
             t.key = key;
           }
-          encodeField(encoder, {surfaces: own, scene: s.scene, target: t.sdf, previous: t.prev, encoder: t.encoder, contents: (t.contents ??= []), material: s.material, spacing: s.spacing, dpr});
+          encodeField(encoder, {surfaces: own, scene: s.scene, target: t.sdf, previous: t.prev, encoder: t.encoder, contents: (t.contents ??= []), material: s.material, spacing: s.spacing, dpr, unionReach: s.unionReach, imageClip: s.imageClip, gradientBlur: s.gradientBlur, halfPath: s.halfPath});
           ownSdf = t.sdf;
         }
         if (k) encoder.copyTextureToTexture({texture: s.tintGroup, origin: at}, {texture: s.tintPrev, origin: at}, size);
@@ -570,15 +634,16 @@ export async function createRegularGlassRenderer(device) {
       over.draw(3);
       over.end();
     },
-    /** @param o.element @param o.glow @param o.size @param o.viewRadius @param o.inPlace */
-    encodeGlow(encoder, {id, target, element, view, glow, size, viewRadius, scissor, inPlace = false}) {
+    /** @param o.element @param o.glow @param o.size @param o.viewRadius @param o.inPlace @param o.layer */
+    encodeGlow(encoder, {id, target, element, view, glow, size, viewRadius, scissor, inPlace = false, layer = false}) {
       const s = slots.get(id);
       if (!s?.sdf || !s.alloc) return;
-      const a = s.alloc, [W, H] = [target.width, target.height], e = view ?? element.rect;
+      const [W, H] = [target.width, target.height], e = view ?? element.rect;
+      const a = layer ? {x: 0, y: 0, w: W, h: H} : s.alloc;
       const x0 = Math.max(e.x - 2, a.x, scissor[0], 0), y0 = Math.max(e.y - 2, a.y, scissor[1], 0);
       const x1 = Math.min(e.x + e.w + 2, a.x + a.w, scissor[0] + scissor[2], W), y1 = Math.min(e.y + e.h + 2, a.y + a.h, scissor[1] + scissor[3], H);
       if (x1 <= x0 || y1 <= y0) return;
-      sharedGlowUnder = ensureShared(sharedGlowUnder, W, H);
+      if (!layer) sharedGlowUnder = ensureShared(sharedGlowUnder, W, H);
       const side = Math.round(glow.side * 1000) / 1000;
       let image = glowDiscs.get(side);
       if (!image) {
@@ -602,18 +667,18 @@ export async function createRegularGlassRenderer(device) {
       const u = new Float32Array(36);
       u.set(BIG_GLOW, 0);
       const half = Math.f16round ?? ((v) => v);
-      u.set([glow.first || inPlace ? half(byte(glow.big)) : glow.big > 0 ? 1 : 0, byte(glow.little), 0, 0, ...(glow.quad ?? [cx + (image.origin - glow.side / 2) * sx, cy + (image.origin - glow.side / 2) * sy, image.extent * sx, image.extent * sy]), ox, oy, a.x, a.y, s.glowGroup.width, s.glowGroup.height, curve[0], curve[1]], 20);
+      u.set([glow.first || inPlace ? half(byte(glow.big)) : byte(glow.big) > 0 ? 1 : 0, byte(glow.little), 0, 0, ...(glow.quad ?? [cx + (image.origin - glow.side / 2) * sx, cy + (image.origin - glow.side / 2) * sy, image.extent * sx, image.extent * sy]), ox, oy, a.x, a.y, s.glowGroup.width, s.glowGroup.height, curve[0], curve[1]], 20);
       const glowU = uniform(144);
       retire(glowU);
       device.queue.writeBuffer(glowU, 0, u);
-      encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: sharedGlowUnder, origin: [x0, y0]}, [x1 - x0, y1 - y0]);
+      if (!layer) encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: sharedGlowUnder, origin: [x0, y0]}, [x1 - x0, y1 - y0]);
       const left = Math.max(x0, near(e.x)) - ox, top = Math.max(y0, near(e.y)) - oy, scissor2 = [left, top, Math.min(x1, near(e.x + e.w)) - ox - left, Math.min(y1, near(e.y + e.h)) - oy - top];
       if (scissor2[2] <= 0 || scissor2[3] <= 0) return;
       const group = encoder.beginRenderPass({colorAttachments: [{view: s.glowGroup.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store'}]});
       group.setScissorRect(...scissor2);
       group.setPipeline(glowPipe);
       group.setBindGroup(0, device.createBindGroup({layout: glowPipe.getBindGroupLayout(0), entries: [
-        {binding: 1, resource: sharedGlowUnder.createView()}, {binding: 2, resource: image.texture.createView()}, {binding: 3, resource: sdfSampler}, {binding: 4, resource: {buffer: glowU}}, {binding: 5, resource: glowNoise.createView()}]}));
+        {binding: 1, resource: (layer ? target : sharedGlowUnder).createView()}, {binding: 2, resource: image.texture.createView()}, {binding: 3, resource: sdfSampler}, {binding: 4, resource: {buffer: glowU}}, {binding: 5, resource: glowNoise.createView()}]}));
       group.draw(3);
       if (corners) {
         const mesh = device.createBuffer({size: 256, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
@@ -626,6 +691,7 @@ export async function createRegularGlassRenderer(device) {
         group.drawIndexed(24);
       }
       group.end();
+      if (layer) return {tex: s.glowGroup, x: ox, y: oy};
       const fill = encoder.beginRenderPass({colorAttachments: [{view: s.glowMask.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store'}]});
       fill.setScissorRect(...scissor2);
       fill.setPipeline(glowFillPipe);
@@ -664,7 +730,7 @@ export async function createRegularGlassRenderer(device) {
     encodeHighlight(encoder, {platform = IOS26_5, id, target, surfaces, spacing = null, dpr, scheme, materialComposite = null, scissor, rimOpacity = 1, variant = 'regular'}) {
       const s = slots.get(id);
       if (!s) throw new Error('prepare() the glass before encodeHighlight()');
-      const recipe = highlightRecipe(materialComposite ?? [{colorScheme: scheme, weight: 1}], platform);
+      const recipe = highlightRecipe(materialComposite ?? [{colorScheme: scheme, weight: 1}], platform, variant);
       if (!recipe || !s.alloc) return;
       const shortSide = glassShortSide(surfaces, dpr);
       const a = s.alloc, [W, H] = [target.width, target.height];
@@ -674,11 +740,13 @@ export async function createRegularGlassRenderer(device) {
       [[ox, oy, 0, 0], [ox + ew, oy, ew, 0], [ox + ew, oy + eh, ew, eh], [ox, oy + eh, 0, eh]].forEach(([x, y, u, w], i) => v.set([x, y, 0, 1, u, w], i * 12));
       device.queue.writeBuffer(s.hlVertices, 0, v);
       device.queue.writeBuffer(s.hlVertexU, 0, new Float32Array([2 / W, 0, 0, 0, 0, -2 / H, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1, 1 / a.w, 1 / a.h, 0, 0]));
-      const u = new Float32Array(92);
+      const u = new Float32Array(100);
       u.set(recipe.columns, 24); u.set([recipe.clamp ?? 0, recipe.preserveHue ?? 0], 44); u.set(recipe.highlight, 68);
       u[89] = 1 - Math.min(1, Math.max(0, rimOpacity));
-      const spread = Math.PI / 2 + (2.792526803190927 - Math.PI / 2) * Math.min(1, Math.max(0, (shortSide - 166) / (201.3 - 166)));
+      const {from, to, range: [lo, hi]} = platform.highlight.spread ?? {from: Math.PI / 2, to: 2.792526803190927, range: [166, 201.3]};
+      const spread = from + (to - from) * Math.min(1, Math.max(0, (shortSide - lo) / (hi - lo)));
       u[68 + 1] = u[68 + 6] = Math.cos(spread);
+      if (recipe.diffuse) u.set(packDiffuse(u.subarray(68, 88), recipe.diffuse, spread, spread), 92);
       device.queue.writeBuffer(s.hlU, 0, u);
       const x0 = Math.min(W, Math.max(0, Math.floor(ox) - 1)), y0 = Math.min(H, Math.max(0, Math.floor(oy) - 1));
       const x1 = Math.min(W, Math.ceil(ox + ew) + 1), y1 = Math.min(H, Math.ceil(oy + eh) + 1);
@@ -690,7 +758,7 @@ export async function createRegularGlassRenderer(device) {
         const scene = sdfScene({surfaces: sceneSurfaces(surfaces, dpr), unionSmoothness: smoothness(spacing), size: [W, H], origin: [0, 0], scissor: [0, 0, W, H], renderScale: dpr, screenCenter: [0, 0],
           gradientOvalization: s.scene.gradientOvalization, sdfPadding: Math.fround(smoothness(spacing) + 1)});
         scene.forEach((input, i) => {
-          const pipeline = rimPipes[input.kind === 'rect' ? 'rect' : 'curve'], d = ((s.rimBuffers ??= [])[i] ??= {vertices: device.createBuffer({size: 768, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}), indices: device.createBuffer({size: 108, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST}), vertex: uniform(80), geometry: uniform(112), highlight: uniform(368)});
+          const pipeline = rimPipes[input.kind === 'rect' ? 'rect' : 'curve'], d = ((s.rimBuffers ??= [])[i] ??= {vertices: device.createBuffer({size: 768, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}), indices: device.createBuffer({size: 108, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST}), vertex: uniform(80), geometry: uniform(112), highlight: uniform(400)});
           input.vertexUniform.set(orthographicProjection([W, H]));
           for (const [name, data] of [['vertices', input.vertices], ['indices', input.indices], ['vertex', input.vertexUniform], ['geometry', input.uniform], ['highlight', u]]) device.queue.writeBuffer(d[name], 0, data);
           encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: sharedSnap, origin: [qx, qy]}, [qw, qh]);
@@ -720,7 +788,7 @@ export async function createRegularGlassRenderer(device) {
       };
       if (variant === 'text' && !s.inline) {
         TEXT_OVERLAYS(platform).forEach((o, i) => {
-          const t = new Float32Array(92);
+          const t = new Float32Array(100);
           t.set(o.columns, 24); t.set([1, 0], 44);
           if (o.kind === 'face') { t.set([-0.5 / dpr, 0.5 / dpr, 0, 1], 68); t[78] = -1; } else t.set(o.highlight, 68);
           t[89] = u[89];
@@ -741,7 +809,6 @@ export async function createRegularGlassRenderer(device) {
       p.drawIndexed(6);
       p.end();
     },
-    inFlight() { let n = 0; for (const s of slots.values()) if (s.lumaMapping) n++; return n; },
     collect(onLuma) {
       for (const [id, s] of slots) {
         if (!s.lumaCopied || s.lumaMapping) continue;
@@ -764,7 +831,7 @@ export async function createRegularGlassRenderer(device) {
       s.tintSnap?.destroy(); s.tintGroup?.destroy(); s.tintPrev?.destroy(); s.glowUnder?.destroy(); s.glowGroup?.destroy(); s.glowMask?.destroy(); s.glowMesh?.destroy(); s.glowU?.destroy(); s.contentBefore?.destroy(); s.contentAfter?.destroy(); s.contentU?.destroy(); s.rimBuffers?.forEach((d) => Object.values(d).forEach((b) => b.destroy()));
       for (const t of s.tintSdf) { t.encoder.destroy(); t.sdf?.destroy(); t.prev?.destroy(); }
       s.analytic?.destroy(); s.gaussian?.destroy(); s.lodU?.destroy(); s.source?.destroy(); s.sdf?.destroy(); s.sdfPrev?.destroy(); s.sdfEncoder?.destroy(); s.contents?.forEach((c) => c?.destroy()); s.tintSdf?.forEach((t) => t.contents?.forEach((c) => c?.destroy()));
-      s.snapshot?.destroy(); s.sdfRaw?.destroy();
+      s.snapshot?.destroy(); s.sdfRaw?.destroy(); s.sdfLens?.destroy(); s.lensEncoder?.destroy();
       slots.delete(id);
     },
     destroy() {

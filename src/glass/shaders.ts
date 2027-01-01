@@ -89,7 +89,7 @@ ${supercircleWGSL}
   let r = min(portal.c.z, min(hs.x, hs.y));
   let px = portal.b.z * dpr;
   let cover = supercircle(local * px, portal.c.xy * px, r * px);
-  let c = select(vec2f((local.x - hs.x) / portal.b.w + portal.d.z * 0.5, local.y / portal.b.w), local, portal.a.w > 0.5);
+  let c = local / mix(portal.b.w, 1.0, portal.a.w);
   let uv = (portal.d.xy + c) * dpr / vec2f(textureDimensions(tex));
   return textureSampleLevel(tex, samp, uv, 0.0) * cover;
 }
@@ -185,7 +185,7 @@ fn lensMap(p: vec2f, half: vec2f, ov: f32, H: f32) -> vec3f {
   let F2 = lensMap((P - c0) / A, half, cl.c.w, cl.c.z);
   let P2 = P + a * A * F2.xy;
   let F1 = lensMap((P2 - c0) / A, half, cl.c.y, cl.c.x);
-  let P1 = P2 + a * A * F1.xy;
+  let P1 = P2 + cl.b.w * A * F1.xy;
   let uv = (P1 - cl.d.xy) / cl.d.zw;
   return textureSampleLevel(tex, samp, uv, 0.0) * q.pad.x * F1.z * F2.z;
 }
@@ -220,11 +220,24 @@ struct QOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1
   let bg = d.rgb / max(d.a, 0.000001);
   let m = bg.r * ink.m[0] + bg.g * ink.m[1] + bg.b * ink.m[2] + d.a * ink.m[3] + ink.m[4];
   let vib = ink.vibrant.x > 0.5;
-  let clampC = ink.vibrant.y > 0.5 || ink.m[3].w < 1.0;
+  let clampC = ink.vibrant.y > 0.5 || ink.m[3].w < 1.0 || ink.vibrant.w > 0.5;
   let color = select(ink.color.rgb, select(m.rgb, clamp(m.rgb, vec3f(0.0), vec3f(1.0)), clampC), vib);
   let s = textureSample(tex, samp, in.uv).a;
-  let a = select(s, round(s * cover * 255.0) / 255.0, q.pad.x > 0.5) * select(ink.color.a, clamp(m.a, 0.0, 1.0) * ink.color.a, vib);
-  if (ink.vibrant.z > 0.5) { return vec4f(clamp(color * a, vec3f(0.0), vec3f(1.0)), a); }
+  let mask = select(s, round(s * cover * 255.0) / 255.0, q.pad.x > 0.5);
+  let a = mask * select(ink.color.a, clamp(m.a, 0.0, 1.0) * ink.color.a, vib);
+  if (ink.vibrant.z > 0.5) {
+    if (ink.vibrant.z > 1.5) {
+      let first = a * ink.color.r;
+      let rgb = round(clamp(color * first, vec3f(0.0), vec3f(1.0)) * 255.0) / 255.0;
+      let over = round(clamp(d * (1.0 - first) + vec4f(rgb, first), vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
+      let under = over.rgb / max(over.a, 0.000001);
+      let next = under.r * ink.m[0] + under.g * ink.m[1] + under.b * ink.m[2] + over.a * ink.m[3] + ink.m[4];
+      let tint = select(next.rgb, clamp(next.rgb, vec3f(0.0), vec3f(1.0)), clampC);
+      let second = mask * clamp(next.a, 0.0, 1.0) * ink.color.a * ink.color.g;
+      return vec4f(clamp(tint * second, vec3f(0.0), vec3f(1.0)) + rgb * (1.0 - second), second + first * (1.0 - second));
+    }
+    return vec4f(clamp(color * a, vec3f(0.0), vec3f(1.0)), a);
+  }
   let v = clamp(clamp(color * a, vec3f(0.0), vec3f(1.0)) + d.rgb * (1.0 - a), vec3f(0.0), vec3f(1.0)) * 255.0;
   return vec4f(ceil(v - 0.5) / 255.0, a + d.a * (1.0 - a));
 }
@@ -232,7 +245,7 @@ struct QOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1
 
 export const vibrantWGSL = `
 struct QuadU { canvas: vec2f, center: vec2f, half: vec2f, pad: vec2f };
-struct Vibrancy { c: array<vec4f, 5>, opacity: f32, layer: f32 };
+struct Vibrancy { c: array<vec4f, 5>, opacity: f32, layer: f32, level: f32 };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> q: QuadU;
@@ -254,7 +267,7 @@ struct QOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   let bg = d.rgb / max(d.a, 0.000001);
   let m = bg.r * v.c[0] + bg.g * v.c[1] + bg.b * v.c[2] + d.a * v.c[3] + v.c[4];
   let a = clamp(m.a, 0.0, 1.0) * v.opacity * cov;
-  let c = select(m.rgb, clamp(m.rgb, vec3f(0.0), vec3f(1.0)), m.a < 1.0);
+  let c = select(m.rgb, clamp(m.rgb, vec3f(0.0), vec3f(1.0)), m.a < 1.0 || v.level > 0.5);
   if (v.layer > 0.5) { return vec4f(clamp(c * a, vec3f(0.0), vec3f(1.0)), a); }
   return vec4f(clamp(c * a, vec3f(0.0), vec3f(1.0)) + d.rgb * (1.0 - a), a + d.a * (1.0 - a));
 }

@@ -4,13 +4,13 @@ const f = Math.fround;
 
 export type WrapperInputs = {sourceScale: number; shadowExtent: number; shadowOffset: readonly number[]; hostLinear: readonly number[]; layerLinear: readonly number[]};
 export type AnalyticEntry = {rect: readonly number[]; radius: number; curve: number;
-  wrapperScalars: {layerFloat68: number; layerFloat6c: number; nestedScalar: number; outerInputs: WrapperInputs}};
+  wrapperScalars: {layerFloat68: number; layerFloat6c: number; nestedScalar: number; outerInputs: WrapperInputs; outset?: number}};
 
-function scalarsOf({layerFloat68, layerFloat6c, nestedScalar, outerInputs: o}: AnalyticEntry['wrapperScalars']) {
+function scalarsOf({layerFloat68, layerFloat6c, nestedScalar, outerInputs: o, outset = 0}: AnalyticEntry['wrapperScalars']) {
   if (!o.hostLinear.every((v, i) => f(v) === f(o.layerLinear[i]))) throw new RangeError('unequal linear transform wrapper input branch remains unvalidated');
   if (!Object.is(o.sourceScale, f(o.sourceScale)) || !Number.isFinite(o.shadowExtent)) throw new RangeError('a float32 source scale and a finite shadow extent required');
   const extent = f(o.shadowExtent + o.shadowExtent), offset = o.shadowOffset.map((v) => -(-f(v)));
-  return [layerFloat6c > 4096 ? 4096 : layerFloat6c, 0 < layerFloat68 ? 0 : layerFloat68, extent, offset[0], offset[1], o.sourceScale, nestedScalar];
+  return [layerFloat6c > 4096 ? 4096 : layerFloat6c, f(outset) < layerFloat68 ? f(outset) : layerFloat68, extent, offset[0], offset[1], o.sourceScale, nestedScalar];
 }
 
 export function analyticAxes(entry: AnalyticEntry) {

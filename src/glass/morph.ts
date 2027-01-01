@@ -9,6 +9,8 @@ export interface MorphSettings {
   pulse: {up: Spring; height: Spring; heightDelay: number; width: Spring; widthDelay: number; maxScale: number; maxPoints: number; blur: {radius: number; spring: Spring} | null};
   kick: {scale: number; out: Spring; outDelay: number; back: Spring; backDelay: number};
   maxDistance: number;
+  closeHop?: boolean;
+  apart?: boolean;
   materialize: Curve;
 }
 export const TOOLBAR_MORPH: MorphSettings = {
@@ -19,7 +21,7 @@ export const TOOLBAR_MORPH: MorphSettings = {
 };
 
 const isEase = (c: Curve): c is Ease => !Array.isArray(c);
-function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], u: number) {
+export function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], u: number) {
   if (u <= 0) return 0;
   if (u >= 1) return 1;
   const f = (a: number, b: number, t: number) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
@@ -28,32 +30,50 @@ function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], u
   return f(y1, y2, t);
 }
 export class Fluid {
-  v = 0; f = 0; k = 0; c = 0; to: number; next: {at: number; to: number; spring: Curve} | null = null;
+  v = 0; f = 0; k = 0; c = 0; to: number; next: {at: number; to: number; spring: Curve; addEase?: boolean} | null = null;
   ease: {from: number; at: number; curve: Ease} | null = null;
+  private tails?: {delta: number; at: number; curve: Ease}[];
   constructor(public x: number, public t: number) { this.to = x; }
-  go(at: number, to: number, spring: Curve) {
-    if ((this.k !== 0 || this.ease) && at > this.t + 1e-9) { this.next = {at, to, spring}; return this; }
+  go(at: number, to: number, spring: Curve, addEase = false) {
+    if ((this.k !== 0 || this.ease) && at > this.t + 1e-9) { this.next = {at, to, spring, addEase}; return this; }
     this.next = null;
-    this.at(at); this.t = Math.max(this.t, at); this.to = to;
-    if (isEase(spring)) { this.ease = {from: this.x, at: this.t, curve: spring}; this.k = 0; this.v = this.f = 0; return this; }
+    this.at(at); this.t = Math.max(this.t, at);
+    let from = this.x;
+    if (addEase && this.ease && isEase(spring)) {
+      if (this.to === to) return this;
+      const e = this.ease;
+      if (this.to !== e.from) (this.tails ??= []).push({at: e.at, curve: e.curve, delta: this.to - e.from});
+      from = this.to;
+    } else this.tails = undefined;
+    this.to = to;
+    if (isEase(spring)) { this.ease = {from, at: this.t, curve: spring}; this.k = 0; this.v = this.f = 0; return this; }
     this.ease = null;
     this.k = Math.min((2 * Math.PI / spring[0]) ** 2, 44999.99999999999); this.c = -2 * (1 - spring[1]) * Math.sqrt(this.k);
     return this;
   }
   at(time: number): number {
-    if (this.next && time >= this.next.at) { const n = this.next; this.next = null; this.at(n.at); this.go(n.at, n.to, n.spring); }
+    if (this.next && time >= this.next.at) { const n = this.next; this.next = null; this.at(n.at); this.go(n.at, n.to, n.spring, n.addEase); }
     if (this.ease) {
       const e = this.ease, u = (time - e.at) / e.curve.duration;
       this.t = Math.max(this.t, time);
       this.x = e.from + (this.to - e.from) * bezierAt(e.curve.bezier, u);
-      if (u >= 1) { this.x = this.to; this.ease = null; }
+      if (this.tails) {
+        for (let i = this.tails.length - 1; i >= 0; --i) {
+          const p = this.tails[i], t = (time - p.at) / p.curve.duration;
+          if (t >= 1) this.tails.splice(i, 1);
+          else this.x += p.delta * (bezierAt(p.curve.bezier, t) - 1);
+        }
+        if (!this.tails.length) this.tails = undefined;
+      }
+      if (u >= 1 && !this.tails) { this.x = this.to; this.ease = null; }
       return this.x;
     }
     if (this.k === 0) { this.t = Math.max(this.t, time); return this.x; }
     while (this.t < time) { const vh = this.v + this.f / 600; this.x += vh / 300; this.f = this.c * vh + this.k * (this.to - this.x); this.v = vh + this.f / 600; this.t += 1 / 300; }
     return this.x;
   }
-  get settled() { return !this.next && !this.ease && Math.abs(this.x - this.to) < 1e-3 && Math.abs(this.v) < 1e-2; }
+  get settled() { return this.within(1e-3, 1e-2); }
+  within(d: number, v: number) { return !this.next && !this.ease && Math.abs(this.x - this.to) < d && Math.abs(this.v) < v; }
 }
 export class Pulse {
   constructor(private S: MorphSettings['pulse']) {}
@@ -73,7 +93,8 @@ export class Pulse {
     this.advance(t);
     return [0, 1].map((a) => { const L = Math.min(Math.sqrt(this.S.maxScale), Math.sqrt((size[a] + this.S.maxPoints) / size[a])), f = (x: number) => 1 / L + x * (L - 1 / L); return f(this.ch[2 * a].at(t)) * f(this.ch[2 * a + 1].at(t)); }) as [number, number];
   }
-  get settled() { return !this.steps.length && this.ch.every((c) => c.settled); }
+  get settled() { return this.within(1e-3, 1e-2); }
+  within(d: number, v: number) { return !this.steps.length && this.ch.every((c) => c.within(d, v)); }
 }
 class Kick {
   constructor(private S: MorphSettings['kick']) {}
@@ -87,11 +108,11 @@ class Kick {
     while (this.steps.length && this.steps[0].at <= t) { const s = this.steps.shift()!; this.x.go(s.at, s.to, s.spring); }
     return this.x.at(t);
   }
-  get settled() { return !this.steps.length && this.x.settled; }
+  within(d: number, v: number) { return !this.steps.length && this.x.within(d, v); }
 }
 
 const hidden = (h: HTMLElement, p: number, materialize = false, pulseBlur = 0) => {
-  const still = Math.abs(p) < 1e-4 && pulseBlur < 1e-3, opacity = Math.min(1, Math.max(0, 1 - p)), scale = 1 + ((materialize ? 1.2 : .2) - 1) * p, blur = Math.hypot(Math.max(0, 10 * p), pulseBlur);
+  const still = h.dataset.lgGhost === undefined && Math.abs(p) < 1e-4 && pulseBlur < 1e-3, opacity = Math.min(1, Math.max(0, 1 - p)), scale = 1 + ((materialize ? 1.2 : .2) - 1) * p, blur = Math.hypot(Math.max(0, 10 * p), pulseBlur);
   if (still) delete h.dataset.lgLayer; else h.dataset.lgLayer = `${opacity} ${scale} ${blur}`;
 };
 
@@ -122,9 +143,17 @@ export interface Entry {
   snap: Place | null; last?: Place | null; read: (copy?: boolean) => Place | null;
 }
 export type Box = {cx: number; cy: number; w: number; h: number};
-const apartFrom = (a: Box, b: Box): [number, number] => {
-  const apart = b.cx + b.w / 2 <= a.cx - a.w / 2 || a.cx + a.w / 2 <= b.cx - b.w / 2 || b.cy + b.h / 2 <= a.cy - a.h / 2 || a.cy + a.h / 2 <= b.cy - b.h / 2;
-  return apart ? [b.cx - a.cx, b.cy - a.cy] : [0, 0];
+const nsOk = (a: Entry, b: Entry) => (a.id === undefined) === (b.id === undefined) && (a.id === undefined || (a.ns ?? '') === (b.ns ?? ''));
+const samePlace = (a: Box, b: Box | null) => !!b && a.cx === b.cx && a.cy === b.cy && a.w === b.w && a.h === b.h;
+function canSource(a: Box, b: Box) {
+  const area = a.w * a.h;
+  if (b.w * b.h < 3 * area) return true;
+  const lap = (w: number, v: number, d: number) => Math.max(0, Math.min(w, v, (w + v) / 2 - Math.abs(d)));
+  return lap(a.w, b.w, a.cx - b.cx) * lap(a.h, b.h, a.cy - b.cy) >= area / 2;
+}
+const apartFrom = (a: Box, b: Box, rowItems: boolean): [number, number] => {
+  const gap = Math.max(Math.abs(a.cx - b.cx) - (a.w + b.w) / 2, Math.abs(a.cy - b.cy) - (a.h + b.h) / 2);
+  return (rowItems ? gap >= 0 : gap > 0) ? [b.cx - a.cx, b.cy - a.cy] : [0, 0];
 };
 const minimized = (a: Box, b: Box): Box => {
   const mb = (x: number, w: number, X: number, W: number) => (x < X ? Math.min(x + w, Math.max(x, x + w - W)) : x);
@@ -140,16 +169,17 @@ export interface MorphHost {
   leave(e: Entry, on: boolean): void;
   rowItems: boolean;
   items(el: HTMLElement): HTMLElement[];
-  size(): [number, number];
+  size(): [number, number] | [number, number, number, number];
   settled(): void;
   invalidate(): void;
+  apart?(e: Entry, progress: number | null): void;
 }
 
-type Fade = {node: HTMLElement; p: Fluid | null; ghost: boolean; x: Fluid | null; w: number; offset: number; index: number; mat?: boolean; id?: string; ox?: number; born?: number};
+type Fade = {node: HTMLElement; p: Fluid | null; ghost: boolean; x: Fluid | null; w: number; offset: number; index: number; mat?: boolean; id?: string; ox?: number; lead?: number; born?: number};
 type Track = {e: Entry; kind: 'stay' | 'new' | 'leave'; cx: Fluid; cy: Fluid; w: Fluid; h: Fluid; shape: Fluid; grow: Fluid | null; pulse: Pulse; anchor: [number, number];
-  kx: Kick; ky: Kick; fades: Fade[]; offsets: [number, number][]; mat?: boolean; jump?: boolean; until?: number; leftAt?: number; blurred?: boolean;
+  kx: Kick; ky: Kick; fades: Fade[]; offsets: [number, number][]; mat?: boolean; apart?: boolean; jump?: boolean; until?: number; leftAt?: number; blurred?: boolean; appearAt?: number;
   old: {cx: number; w: number; id: string; kept: boolean}[]; pad: number};
-export const hostsOf = (el: HTMLElement) => ([...el.children] as HTMLElement[]).filter((h) => h.dataset.lgGhost === undefined);
+export const hostsOf = (el: HTMLElement) => ([...el.children] as HTMLElement[]).filter((h) => h.dataset.lgGhost === undefined && h.dataset.lgCollect === undefined);
 const logical = (c: Curve) => (isEase(c) ? c.duration : 1.64 * c[0]);
 
 export class Morph {
@@ -164,7 +194,7 @@ export class Morph {
     const all = [...this.entries].filter((e) => e.el?.isConnected);
     const done = () => { for (const e of all) { if (!this.tracks.has(e) && !e.leaving) e.last = e.read(false); e.snap = null; } };
     if (!this.ready) { this.ready = true; for (const e of all) e.leaving?.(); done(); return; }
-    const before = (e: Entry) => e.snap ?? e.last ?? null;
+    const before = (e: Entry) => (e.last || e.leaving ? e.snap ?? e.last ?? null : null);
     const moved = (e: Entry) => { if (this.tracks.has(e)) return false; const b = before(e), n = e.read(false); return !!b && !!n && (Math.abs(b.cx - n.cx) > .01 || Math.abs(b.cy - n.cy) > .01 || Math.abs(b.w - n.w) > .01 || Math.abs(b.h - n.h) > .01); };
     const changed = all.some((e) => e.animated && (e.leaving ? this.tracks.get(e)?.kind !== 'leave' : !before(e) || before(e)!.keys !== e.keys || moved(e)));
     if (!changed) { done(); return; }
@@ -184,12 +214,52 @@ export class Morph {
 
   private clock() { return frameNow() / 1000; }
 
+  private reconnect(entries: Entry[], before: (e: Entry) => Place | null, time: number) {
+    const returning = new Map<Entry, Track>();
+    const bind = (k: Track, e: Entry) => {
+      k.e = e;
+      for (const f of k.fades) { f.node = e.el!; f.index = 0; }
+      this.tracks.set(e, k);
+    };
+    for (const k of [...this.tracks.values()]) {
+      if (k.e.el?.isConnected) continue;
+      this.tracks.delete(k.e);
+      const copy = k.e.motion && entries.find(e => e.leaving && e.motion === k.e.motion && !this.tracks.has(e));
+      if (!copy) continue;
+      bind(k, copy);
+      if (k.appearAt !== undefined && time <= k.appearAt + 1e-9) {
+        for (const v of [k.cx, k.cy, k.w, k.h, k.shape]) v.x = v.to;
+        for (const f of k.fades) if (f.p) f.p.x = f.p.to;
+      }
+      k.appearAt = undefined;
+    }
+    const incoming = entries.filter(e => !e.leaving && !before(e));
+    if (!incoming.length) return returning;
+    for (const k of [...this.tracks.values()]) {
+      if (k.kind !== 'leave' || !k.e.leaving || time >= (k.until ?? Infinity)) continue;
+      const slot = before(k.e);
+      if (!slot) continue;
+      const matches = incoming.filter(e => !returning.has(e) && samePlace(slot, e.read(false)));
+      if (matches.length !== 1) continue;
+      const e = matches[0];
+      this.tracks.delete(k.e);
+      k.e.leaving();
+      returning.set(e, k);
+      if (nsOk(e, k.e)) bind(k, e);
+    }
+    return returning;
+  }
+
   private run(entries: Entry[], before: (e: Entry) => Place | null) {
     const S = this.settings, anim = this.animation!, glassy = anim === 'default', host = this.host;
     const tr: Curve = glassy ? S.transition : anim, ap: Curve = glassy ? S.appear : anim, matC: Curve = glassy ? S.materialize : anim;
+    const addEase = !host.rowItems && isEase(tr);
     const T0 = this.clock();
     this.since = T0;
-    for (const k of [...this.tracks.values()]) if (!k.e.el?.isConnected) this.tracks.delete(k.e);
+    const returning = host.rowItems ? new Map<Entry, Track>() : this.reconnect(entries, before, T0);
+    if (host.rowItems) {
+      for (const k of [...this.tracks.values()]) if (!k.e.el?.isConnected) this.tracks.delete(k.e);
+    } else if (returning.size) entries = entries.filter(e => e.el?.isConnected);
     const resized = new Set<Track>(), pulsed = new Set<Track>();
     const relay = new Map<Entry, Entry>(), relayed = new Set<Entry>();
     if (host.rowItems && !entries.some((e) => !e.leaving && before(e))) {
@@ -206,7 +276,7 @@ export class Morph {
       if (relayed.has(e)) continue;
       const partner = relay.get(e), el = e.el!, s = partner ? before(partner) : before(e);
       let k = this.tracks.get(e);
-      const was = k?.kind ?? null, kind = e.leaving ? 'leave' : k || s ? 'stay' : 'new';
+      const was = k?.kind ?? null, kind = e.leaving ? 'leave' : returning.has(e) ? 'new' : k || s ? 'stay' : 'new';
       const oldK = s ? s.keys.split('|') : [], newK = e.keys.split('|'), live = host.items(el);
       const keep = (j: number) => kind === 'stay' && !!s && j < oldK.length && oldK[j] === newK[j] && s.hosts[j]?.orig === live[j];
       const replaced = kind !== 'leave' && !!s && (s.keys !== e.keys);
@@ -220,9 +290,13 @@ export class Morph {
       if (was === 'leave' && kind !== 'leave') { host.leave(e, false); k.until = undefined; }
       if (kind === 'leave' && was !== 'leave') {
         host.leave(e, true); k.leftAt = T0;
-        for (const n of host.items(el)) { const f = k.fades.find((x) => x.node === n); if (f) { if (!f.p) f.p = new Fluid(0, T0); f.p.go(T0, 1, tr); } else { k.fades.push({node: n, p: new Fluid(0, T0).go(T0, 1, tr), ghost: false, x: null, w: 0, offset: 0, index: -1}); } }
+        for (const n of host.items(el)) {
+          const f = k.fades.find(x => x.node === n);
+          if (f) (f.p ??= new Fluid(0, T0)).go(T0, 1, tr, addEase);
+          else k.fades.push({node: n, p: new Fluid(0, T0).go(T0, 1, tr), ghost: false, x: null, w: 0, offset: 0, index: -1});
+        }
       }
-      if (replaced || kind === 'new') {
+      if (replaced || (kind === 'new' && returning.get(e) !== k)) {
         const olds = s?.hosts ?? [];
         k.pad = parseFloat(getComputedStyle(el).paddingLeft) || 0;
         k.old = olds.map(({cx, w}, i) => ({cx, w, kept: keep(i), id: keep(i) ? `n${i}` : `o${i}@${T0}`}));
@@ -236,7 +310,7 @@ export class Morph {
           node.style.marginTop = `${-node.offsetHeight / 2}px`;
           const p = old?.p ?? new Fluid(0, T0);
           k.fades = k.fades.filter((x) => x !== old);
-          k.fades.push({node, p: p.go(T0, 1, tr), ghost: true, x: new Fluid(cx, T0), w, offset: 0, index: -1, id: k.old[i].id, ox: cx});
+          k.fades.push({node, p: p.go(T0, 1, tr), ghost: true, x: new Fluid(cx, T0), w, offset: 0, index: -1, id: k.old[i].id, ox: cx, lead: cx - s!.cx + s!.w / 2});
         });
         live.forEach((n, j) => { if (keep(j)) return; k.fades = k.fades.filter((x) => x.node !== n); hidden(n, 1); k.fades.push({node: n, p: new Fluid(1, T0), ghost: false, x: null, w: 0, offset: 0, index: j}); });
         if (kind === 'stay') k.grow = null;
@@ -249,47 +323,61 @@ export class Morph {
       for (const k of tracks) {
         if (k.kind === 'leave') continue;
         host.reset(k.e);
-        const now = k.e.read(false)!;
+        const now = k.e.read(false);
+        if (!now) continue;
         k.e.last = now;
         target.set(k, {cx: now.cx, cy: now.cy, w: now.w, h: now.h, hosts: now.hosts.map((x) => x.cx), ws: now.hosts.map((x) => x.w)});
       }
-      const stayers = tracks.filter((k) => k.kind === 'stay');
+      const stayers = tracks.filter((k) => k.kind === 'stay' && target.has(k));
       const dpr = devicePixelRatio || 1, px = (d: number) => Math.sign(d) * Math.round(Math.abs(d) * dpr) / dpr;
       const axis = (a0: number, a1: number, b0: number, b1: number) => (Math.abs((a0 + a1) - (b0 + b1)) < 1e-9 ? 0 : px(Math.max(0, Math.max(a0, b0) - Math.min(a1, b1))));
       const dist = (a: Box, b: Box) => Math.hypot(axis(a.cx - a.w / 2, a.cx + a.w / 2, b.cx - b.w / 2, b.cx + b.w / 2), axis(a.cy - a.h / 2, a.cy + a.h / 2, b.cy - b.h / 2, b.cy + b.h / 2));
-      const nsOk = (a: Entry, b: Entry) => (a.id === undefined) === (b.id === undefined) && (a.id === undefined || (a.ns ?? '') === (b.ns ?? ''));
       const match = (e: Entry, b: Box, others: [Entry, Box][]) => {
         let src: Track | null = null, best = Infinity;
-        for (const q of stayers) { if (!nsOk(e, q.e)) continue; const d = dist(target.get(q)!, b); if (d < best) { best = d; src = q; } }
+        for (const q of stayers) {
+          const a = target.get(q)!;
+          if (!nsOk(e, q.e) || (!host.rowItems && !canSource(a, b))) continue;
+          const d = dist(a, b);
+          if (d < best) { best = d; src = q; }
+        }
         if (!src) return null;
         const t = target.get(src)!;
-        if (best > S.maxDistance + 1e-6 && !others.some(([o, ob]) => o !== e && nsOk(e, o) && dist(ob, b) <= S.maxDistance + 1e-6 && dist(t, ob) < best)) return null;
-        return {src, offset: apartFrom(t, b)};
+        if (best > S.maxDistance + 1e-6 && !others.some(([o, ob]) => o !== e && nsOk(e, o) && dist(ob, b) <= S.maxDistance + 1e-6 &&
+          (S.closeHop ? dist(t, ob) <= S.maxDistance + 1e-6 : dist(t, ob) < best) && (host.rowItems || canSource(t, ob)))) return null;
+        return {src, offset: apartFrom(t, b, host.rowItems)};
       };
       const side = (o: number) => (o < 0 ? 1 : o > 0 ? 0 : .5);
       const frame = (k: Track): Box => ({cx: k.cx.x, cy: k.cy.x, w: k.w.x, h: k.h.x});
-      const go = (k: Track, b: Box, c: Curve, at = T) => { k.cx.go(at, b.cx, c); k.cy.go(at, b.cy, c); k.w.go(at, b.w, c); k.h.go(at, b.h, c); };
-      const [cw, ch] = host.size();
+      const go = (k: Track, b: Box, c: Curve, at = T) => {
+        k.cx.go(at, b.cx, c, addEase); k.cy.go(at, b.cy, c, addEase); k.w.go(at, b.w, c, addEase); k.h.go(at, b.h, c, addEase);
+      };
+      const [cw, ch, ox, oy] = host.size();
+      const anchor = (source: Box, dx: number, dy: number): [number, number] => ox === undefined || oy === undefined
+        ? [side(dx), side(dy)] : [side(ox + cw / 2 - source.cx), side(oy + ch / 2 - source.cy)];
       const newcomers = tracks.filter((k) => k.kind === 'new' && target.has(k)).map((k) => [k.e, target.get(k)!] as [Entry, Box]);
-      const leavers = tracks.filter((k) => k.kind === 'leave').map((k) => [k.e, frame(k)] as [Entry, Box]);
+      const leavingBox = (k: Track) => host.rowItems ? frame(k) : before(k.e) ?? frame(k);
+      const leavers = tracks.filter((k) => k.kind === 'leave').map((k) => [k.e, leavingBox(k)] as [Entry, Box]);
       const removing = new Map<Track, [number, number][]>();
       for (const k of tracks) k.offsets = [];
       for (const k of tracks) {
         const t = target.get(k);
         if (k.kind === 'stay' && t) {
-          go(k, t, tr); k.shape.go(T, 1, tr);
+          go(k, t, tr); k.shape.go(T, 1, tr, addEase);
           const pad = k.pad, cell = (id: string, cx: number, w: number): Cell => ({id, x: cx - w / 2 - pad, w: w + 2 * pad});
           const news = t.hosts.map((cx, j) => cell(`n${j}`, cx, t.ws[j])), olds = k.old.map((o, i) => (o.kept && news[i] ? {...news[i]} : cell(o.id, o.cx, o.w)));
           for (const f of k.fades) {
             if (f.ghost && f.node.hasAttribute('data-lg-fill')) { f.x!.go(T, t.cx, tr); continue; }
+            if (f.ghost && k.e.el!.querySelector(':scope > [data-lg-fill="leading"]:not([data-lg-ghost])')) {
+              f.x!.go(T, t.cx - t.w / 2 + f.lead!, tr); continue;
+            }
             if (f.ghost) { const m = itemSource(cell(f.id!, f.ox!, f.w), news, olds, S.maxDistance); f.x!.go(T, m ? t.hosts[+m.id.slice(1)] : f.ox!, tr); continue; }
             const at = t.hosts[f.index] ?? t.cx;
             f.offset = at - t.cx;
             if (!f.p) { f.x!.go(T, at, tr); continue; }
-            if (f.p.to !== 0 || f.p.k === 0) { f.p.go(T, 0, tr); f.born = T0; }
+            if (f.p.to !== 0 || f.p.k === 0) { f.p.go(T, 0, tr, addEase); f.born = T0; }
             if (f.born === T0) {
               const m = itemSource(news[f.index], olds, news, S.maxDistance), o = m && k.old.find((x) => x.id === m.id);
-              f.x = o ? new Fluid(o.cx, T0) : null;
+              f.x = o ? new Fluid(k.fades.some((x) => x.ghost && x.node.dataset.lgFill === 'leading') ? o.cx - o.w / 2 + at - (t.cx - t.w / 2) : o.cx, T0) : null;
             }
             f.x?.go(T, at, tr);
           }
@@ -306,35 +394,53 @@ export class Morph {
           const m0 = k.e.transition === 'materialize' ? null : match(k.e, t, newcomers);
           const m = m0 ?? (relay.size ? {src: k, offset: [0, 0] as [number, number], own: true} : null);
           if (!m) {
-            k.cx = new Fluid(t.cx, T); k.cy = new Fluid(t.cy, T); k.w = new Fluid(t.w, T); k.h = new Fluid(t.h, T); k.shape = new Fluid(1.2, T).go(T, 1, matC); k.grow = null; k.anchor = [.5, .5]; k.mat = true;
+            const old = returning.get(k.e);
+            k.cx = old ? new Fluid(old.cx.to, T).go(T, t.cx, matC) : new Fluid(t.cx, T);
+            k.cy = old ? new Fluid(old.cy.to, T).go(T, t.cy, matC) : new Fluid(t.cy, T);
+            k.w = new Fluid(t.w, T); k.h = new Fluid(t.h, T); k.shape = new Fluid(1.2, T).go(T, 1, matC); k.grow = null; k.anchor = [.5, .5]; k.mat = true;
             k.fades.forEach((f) => { if (!f.ghost) { f.p = new Fluid(1, T).go(T, 0, matC); f.mat = true; f.offset = t.hosts[f.index] - t.cx; } });
             continue;
           }
           const src = m.src, was = frame(src), from = 'own' in m ? {cx: t.cx, cy: t.cy, w: t.w, h: t.h} : minimized(target.get(src) ?? was, t);
-          const offset: [number, number] = 'own' in m ? m.offset : apartFrom(was, t);
-          const start = glassy ? T + S.delay.min + Math.min(S.delay.max, S.delay.factor * Math.hypot(offset[0], offset[1]) / Math.hypot(cw, ch)) : T;
-          k.cx = new Fluid(from.cx, start).go(start, t.cx, ap); k.cy = new Fluid(from.cy, start).go(start, t.cy, ap);
-          k.w = new Fluid(from.w, start).go(start, t.w, ap); k.h = new Fluid(from.h, start).go(start, t.h, ap);
-          k.shape = new Fluid(.2, start).go(start, 1, ap); k.grow = new Fluid(0, start).go(start, 1, ap);
-          k.anchor = [side(offset[0]), side(offset[1])];
+          const offset: [number, number] = 'own' in m ? m.offset : apartFrom(was, t, host.rowItems);
+          const distance = Math.hypot(...offset);
+          const extra = distance === 0 ? 0 : Math.min(S.delay.max, S.delay.factor * distance / Math.hypot(cw, ch));
+          const start = glassy ? T + S.delay.min + extra : T;
+          if (returning.get(k.e) === k) {
+            go(k, t, ap, start); k.shape.go(start, 1, ap, addEase);
+            for (const f of k.fades) f.p?.go(start, 0, ap, addEase);
+          } else {
+            k.cx = new Fluid(from.cx, start).go(start, t.cx, ap); k.cy = new Fluid(from.cy, start).go(start, t.cy, ap);
+            k.w = new Fluid(from.w, start).go(start, t.w, ap); k.h = new Fluid(from.h, start).go(start, t.h, ap);
+            k.shape = new Fluid(.2, start).go(start, 1, ap); k.grow = new Fluid(0, start).go(start, 1, ap);
+            k.appearAt = start > T ? start : undefined;
+            k.fades.forEach((f, j) => { if (!f.ghost) { f.p = new Fluid(1, start).go(start, 0, ap); f.offset = t.hosts[j] - t.cx; } });
+          }
+          k.anchor = anchor(was, ...offset);
           if (glassy && !('own' in m)) { src.offsets.push(offset); k.offsets.push(offset); }
           k.mat = false;
-          k.fades.forEach((f, j) => { if (!f.ghost) { f.p = new Fluid(1, start).go(start, 0, ap); f.offset = t.hosts[j] - t.cx; } });
         }
         if (k.kind === 'leave') {
-          if (k.e.transition === 'identity') { k.until = T; continue; }
-          const b = frame(k), m = k.e.transition === 'materialize' ? null : match(k.e, b, leavers), a = m && target.get(m.src);
+          const twin = k.e.id !== undefined && k.leftAt === T0 && tracks.some((q) => q.kind === 'new' && q.e.id === k.e.id && (q.e.ns ?? '') === (k.e.ns ?? ''));
+          if (twin || k.e.transition === 'identity') { k.until = T; continue; }
+          const b = leavingBox(k), m = k.e.transition === 'materialize' ? null : match(k.e, b, leavers), a = m && target.get(m.src);
+          if (!host.rowItems || S.apart) k.mat = !a;
           if (a) {
             go(k, minimized(a, b), tr);
-            k.shape.go(T, .2, tr);
+            k.shape.go(T, .2, tr, addEase);
             if (glassy) removing.set(m!.src, [...(removing.get(m!.src) ?? []), m!.offset]);
             k.until ??= T + logical(tr);
-          } else { k.shape.go(T, 1.2, matC); k.fades.forEach((f) => { f.mat = true; if (f.p) f.p.go(T, 1, matC); }); k.until ??= T + logical(matC); }
+          } else {
+            k.shape.go(T, 1.2, matC, addEase);
+            k.fades.forEach((f) => { f.mat = true; f.p?.go(T, 1, matC, addEase); });
+            k.until ??= T + logical(matC);
+          }
         }
       }
       if (glassy) for (const k of tracks) {
         const mine = [...k.offsets, ...(removing.get(k) ?? [])];
-        if (k.kind === 'stay') k.anchor = mine.length && !resized.has(k) ? [side(mine.reduce((a, o) => a + o[0], 0)), side(mine.reduce((a, o) => a + o[1], 0))] : [.5, .5];
+        if (k.kind === 'stay') k.anchor = mine.length && !resized.has(k)
+          ? anchor(target.get(k)!, mine.reduce((a, o) => a + o[0], 0), mine.reduce((a, o) => a + o[1], 0)) : [.5, .5];
         if (((k.kind === 'new' && !k.mat && !k.jump) || (k.kind === 'stay' && (resized.has(k) || mine.length || Math.abs(k.w.x - k.w.to) > .01 || Math.abs(k.h.x - k.h.to) > .01))) && !pulsed.has(k)) { k.pulse.trigger(T); pulsed.add(k); }
         if (k.offsets.length) { k.kx.set(T, k.offsets.reduce((a, o) => a + o[0], 0) / k.offsets.length); k.ky.set(T, k.offsets.reduce((a, o) => a + o[1], 0) / k.offsets.length); }
       }
@@ -349,10 +455,18 @@ export class Morph {
         if (m) {
           const [sx, sy] = k.pulse.scale(T, [f.w, f.h]), sh = k.shape.at(T);
           m.scale = [sx, sy];
+          if (!host.rowItems && k.mat && sh > 0 && (f.w > 80 || f.h > 80)) {
+            const correction = (d: number) => d > 80 ? (1 + (sh - 1) * 80 / d) / sh : 1;
+            m.scale = [sx * correction(f.w), sy * correction(f.h)];
+          }
           m.translation = [f.cx - L.cx + (k.anchor[0] - .5) * f.w * (1 - sx) + k.kx.at(T), f.cy - L.cy + (k.anchor[1] - .5) * f.h * (1 - sy) + k.ky.at(T)];
           m.shape = L === f ? sh : [sh * f.w / L.w, sh * f.h / L.h];
           const fp = k.kind === 'leave' ? k.fades.find((x) => x.p && !x.ghost)?.p?.at(T) : undefined;
           m.glow = fp === undefined ? 1 : Math.min(1, Math.max(0, 1 - fp));
+          if (S.apart && k.mat) {
+            k.apart = true;
+            host.apart?.(k.e, Math.min(1, Math.max(0, 1 - (fp ?? k.fades.find((x) => x.p && !x.ghost)?.p?.at(T) ?? 0))));
+          } else if (k.apart) this.rejoin(k);
         }
         const to = k.cx.to, pb = k.pulse.blur(T);
         if (pb > 0 || k.blurred) {
@@ -361,7 +475,8 @@ export class Morph {
         }
         for (const x of k.fades) {
           if (x.p) hidden(x.node, x.p.at(T), x.mat, pb);
-          if (x.ghost) x.node.style.left = `${x.x!.at(T) - x.w / 2 - (f.cx - f.w / 2)}px`;
+          if (x.ghost && x.node.dataset.lgFill === 'leading') { x.x!.at(T); x.node.style.width = `${f.w}px`; }
+          else if (x.ghost) x.node.style.left = `${x.x!.at(T) - x.w / 2 - (f.cx - f.w / 2)}px`;
           else if (host.rowItems && k.kind !== 'leave' && !x.node.hasAttribute('data-lg-fill')) x.node.style.translate = `${k.grow ? x.offset * (grow - 1) : (x.x ? x.x.at(T) : to + x.offset) - (f.cx + x.offset)}px 0`;
           else x.x?.at(T);
         }
@@ -373,12 +488,15 @@ export class Morph {
     this.planned = () => plan(T0);
     let first = true;
     const step = () => {
-      const pinned = (window as unknown as {__morphAt?: number}).__morphAt, T = typeof pinned === 'number' ? this.since + pinned : this.clock();
+      const T = this.clock();
       if (first) { first = false; plan(T0); }
       apply(T);
       commit(() => { for (const k of [...this.tracks.values()]) if (k.kind === 'leave' && k.until !== undefined && T >= k.until) { this.settle(k); this.tracks.delete(k.e); } });
-      const quiet = (k: Track) => [k.cx, k.cy, k.w, k.h, k.shape].every((x) => x.settled) && k.pulse.settled && k.kx.settled && k.ky.settled && k.fades.every((f) => (!f.p || f.p.settled) && (!f.x || f.x.settled));
-      if (typeof pinned !== 'number' && T - this.since > .3 && [...this.tracks.values()].every(quiet)) {
+      const quiet = (k: Track, d = 1e-3, v = 1e-2) => [k.cx, k.cy, k.w, k.h, k.shape, k.kx, k.ky, k.pulse].every((x) => x.within(d, v)) && k.fades.every((f) => (!f.p || f.p.within(d, v)) && (!f.x || f.x.within(d, v)));
+      if (S.apart && [...this.tracks.values()].every((k) => quiet(k, 6e-3, 6e-2))) {
+        for (const k of this.tracks.values()) if (k.mat && k.kind !== 'leave') { k.mat = false; this.rejoin(k); }
+      }
+      if (T - this.since > .3 && [...this.tracks.values()].every((k) => (host.rowItems || k.kind !== 'leave') && quiet(k))) {
         commit(() => { for (const k of this.tracks.values()) this.settle(k); });
         this.tracks.clear(); this.planned = null;
         host.invalidate(); host.settled();
@@ -389,10 +507,17 @@ export class Morph {
     this.loop.start(step);
   }
 
+  private rejoin(k: Track) {
+    if (!k.apart) return;
+    k.apart = false;
+    this.host.apart?.(k.e, null);
+  }
+
   private settle(k: Track) {
     if (k.kind === 'leave') { k.e.leaving?.(); return; }
     for (const f of k.fades) if (f.ghost) f.node.remove(); else { if (f.p) hidden(f.node, 0); f.node.style.translate = ''; }
     if (k.blurred && k.e.el) { for (const n of this.host.items(k.e.el)) hidden(n, 0); k.blurred = false; }
+    this.rejoin(k);
     k.fades = [];
     Object.assign(k.e.motion ?? {}, {scale: [1, 1], translation: [0, 0], shape: 1, glow: 1});
     this.host.end(k.e);

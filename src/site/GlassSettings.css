@@ -1,0 +1,5 @@
+.glass-settings { display: flex; flex-direction: column; gap: 18px; box-sizing: border-box; font-size: 15px; line-height: 20px; color: var(--lg-label, currentColor); }
+.glass-setting-title { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; font-size: 13px; line-height: 18px; font-weight: 600; opacity: .6; }
+.glass-setting-note { font-weight: 400; }
+.glass-setting-look { height: 50px; }
+.glass-setting-ends { display: flex; justify-content: space-between; margin-top: 4px; font-size: 13px; line-height: 18px; opacity: .6; }

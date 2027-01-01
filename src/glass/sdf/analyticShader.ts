@@ -1,4 +1,5 @@
 import {MATERIAL_WGSL} from '../material/shader.ts';
+import {MATERIAL_UNIFORM_BYTES} from '../material/host.ts';
 
 const MODE4 = `
 struct GlassSDFPrefix {
@@ -135,6 +136,8 @@ fn analyticGlassVertex(@location(0) position:vec4<f32>, @location(1) sdfUV:vec2<
       0.0,
     );`, `    let shiftedPayload = computeAnalyticGlassShadowSDF(
       sdfUV + vec2<f32>(params.shadowOffsetX, params.shadowOffsetY), sdfPrefix);`);
+  once(`textureSampleLevel(sdfTexture, sdfSampler, sdfUV + vec2<f32>(params.ringOffsetX, params.ringOffsetY), 0.0)`,
+    `computeAnalyticGlassShadowSDF(sdfUV + vec2<f32>(params.ringOffsetX, params.ringOffsetY), sdfPrefix)`);
   return MODE4 + MODE0 + shader;
 }
 
@@ -153,7 +156,7 @@ export async function createAnalyticGlass(device: GPUDevice, format: GPUTextureF
   const buffer = (size: number, usage: number) => device.createBuffer({size, usage: usage | GPUBufferUsage.COPY_DST});
   return {
     glass() {
-      const draws: Buffers[] = [], material = buffer(384, GPUBufferUsage.UNIFORM), mvp = buffer(64, GPUBufferUsage.UNIFORM);
+      const draws: Buffers[] = [], material = buffer(MATERIAL_UNIFORM_BYTES, GPUBufferUsage.UNIFORM), mvp = buffer(64, GPUBufferUsage.UNIFORM);
       return {
         encode(pass: GPURenderPassEncoder, {draws: list, uniform, size, source, sampler}: {draws: AnalyticDraw[]; uniform: Float32Array; size: readonly number[]; source: GPUTextureView; sampler: GPUSampler}) {
           device.queue.writeBuffer(material, 0, uniform);

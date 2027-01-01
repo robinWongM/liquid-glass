@@ -4,14 +4,19 @@ export type {LabelLevel, SystemColor} from './platform/types.ts';
 export type GlassScheme = 'light' | 'dark';
 
 /** A label level ('label', 'secondary-label', ...) or a system colour, for `<Vibrant tone>`. */
-export type Tone = LabelLevel | SystemColor | 'menu-highlight' | 'tab-label' | 'alert-preferred' | 'popover-shadow' | 'sheet-shadow' | 'notification-date';
+export type Tone = LabelLevel | SystemColor | 'label-plain' | 'menu-highlight' | 'tab-label' | 'tab-back' | 'tab-prompt' | 'tab-selected' | 'alert-preferred' | 'alert-fill' | 'sidebar-selection' | 'tab-selection' | 'popover-shadow' | 'sheet-shadow' | 'notification-date';
 
 const isLevel = (t: string): t is LabelLevel => t in IOS26_5.palette.labels;
+export const clampsBeforeCoverage = (tone: string, p: Platform) => !!p.palette.labelOffsets && isLevel(tone);
 
 export function toneCSS(tone: Tone, scheme: GlassScheme, opaque = false, p: Platform = IOS26_5): string {
+  if (tone === 'tab-selected') tone = 'blue';
   if (tone === 'menu-highlight') return opaque ? 'rgb(255 255 255)' : scheme === 'dark' ? 'rgb(255 255 255 / .12)' : 'rgb(0 0 0 / .08)';
-  if (tone === 'tab-label') return scheme === 'dark' ? 'rgb(255 255 255)' : 'rgb(0 0 0)';
+  if (tone === 'sidebar-selection' || tone === 'tab-selection') return opaque ? 'rgb(255 255 255)' : scheme === 'dark' ? 'rgb(255 255 255 / .11)' : 'rgb(0 0 0 / .12)';
+  if (tone === 'tab-label' || tone === 'tab-back' || tone === 'label-plain') return scheme === 'dark' ? 'rgb(255 255 255)' : 'rgb(0 0 0)';
+  if (tone === 'tab-prompt') tone = 'secondary-label';
   if (tone === 'notification-date') return 'rgb(255 255 255)';
+  if (tone === 'alert-fill') return opaque ? 'rgb(255 255 255)' : scheme === 'dark' ? 'rgb(255 255 255 / .11)' : 'rgb(0 0 0 / .12)';
   if (tone === 'alert-preferred') return opaque ? 'rgb(255 255 255)' : `rgb(${p.palette.systemColors.blue[scheme].join(' ')})`;
   if (tone === 'popover-shadow' || tone === 'sheet-shadow') return opaque ? 'rgb(0 0 0)' : 'rgb(0 0 0 / .2)';
   if (isLevel(tone)) {
@@ -25,28 +30,60 @@ export function toneCSS(tone: Tone, scheme: GlassScheme, opaque = false, p: Plat
 export function paletteVars(scheme: GlassScheme, p: Platform = IOS26_5): Record<string, string> {
   const vars: Record<string, string> = {};
   for (const t of [...Object.keys(p.palette.labels), ...Object.keys(p.palette.systemColors)] as Tone[]) vars[`--lg-${t}`] = toneCSS(t, scheme, false, p);
+  vars['--lg-label-plain'] = toneCSS('label-plain', scheme);
   vars['--lg-tint'] = toneCSS('blue', scheme, false, p);
-  for (const [k, v] of Object.entries(p.palette.menu)) vars[`--lg-menu-${k}`] = v[scheme];
+  for (const [k, v] of Object.entries(p.palette.menu)) if (typeof v === 'object') vars[`--lg-menu-${k}`] = v[scheme];
   return vars;
 }
 
+export function toneFromMatrix(tone: Tone, scheme: GlassScheme, p: Platform): Float32Array | null {
+  if (tone === 'tab-label') return toneMatrix('label-plain', scheme, scheme, p);
+  const m = tone === 'tab-selected' ? p.palette.vibrancy['tab-selected-from']?.[scheme] : undefined;
+  return m ? new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])) : null;
+}
 export function toneMatrix(tone: Tone, scheme: GlassScheme, system: GlassScheme = scheme, p: Platform = IOS26_5): Float32Array {
   const P = p.palette, POPOVER_SHADOW = P.vibrancy['popover-shadow'], NOTIFICATION_DATE = P.vibrancy['notification-date'];
+  if ((tone === 'alert-fill' || tone === 'sidebar-selection') && !P.vibrancy[tone]) {
+    const dark = scheme === 'dark', v = dark ? 1 : 0;
+    return new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dark ? .11 : .12, v, v, v, 0]);
+  }
+  const TAB_SELECTED = P.vibrancy['tab-selected'];
+  if (tone === 'tab-selected' && !TAB_SELECTED) tone = 'blue';
+  if (tone === 'tab-back') tone = scheme === system ? 'label-plain' : 'tab-label';
+  if (tone === 'tab-prompt') {
+    if (scheme !== system || !P.vibrancy['tab-prompt']) tone = 'secondary-label';
+    else { const m = P.vibrancy['tab-prompt'][scheme]; return new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])); }
+  }
   const TAB_LABEL = P.vibrancy['tab-label'], ALERT_PREFERRED = P.vibrancy['alert-preferred'], MENU_HIGHLIGHT = P.vibrancy['menu-highlight'];
   if (tone === 'popover-shadow' || tone === 'sheet-shadow') { const m = tone === 'sheet-shadow' ? P.vibrancy['sheet-shadow'] : POPOVER_SHADOW; return new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])); }
   if (tone === 'notification-date') return new Float32Array(Array.from({length: 20}, (_, i) => NOTIFICATION_DATE[(i % 4) * 5 + Math.floor(i / 4)]));
-  if (tone === 'menu-highlight' || tone === 'tab-label' || tone === 'alert-preferred') { const m = (tone === 'tab-label' ? TAB_LABEL : tone === 'alert-preferred' ? ALERT_PREFERRED : MENU_HIGHLIGHT)[scheme]; return new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])); }
+  if (tone === 'menu-highlight' || tone === 'tab-label' || tone === 'tab-selected' || tone === 'alert-preferred' || tone === 'alert-fill' || tone === 'sidebar-selection' || tone === 'tab-selection') { const m = (tone === 'tab-selected' ? TAB_SELECTED! : tone === 'tab-label' ? TAB_LABEL : tone === 'alert-preferred' ? ALERT_PREFERRED : tone === 'alert-fill' ? P.vibrancy['alert-fill']! : tone === 'sidebar-selection' ? P.vibrancy['sidebar-selection']! : tone === 'tab-selection' ? P.tabSelection : MENU_HIGHLIGHT)[scheme]; return new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])); }
+  if (tone === 'label-plain') { const v = scheme === 'dark' ? 1 : 0; return new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, v, v, v, 0]); }
   let k: number, off: number[], alpha: number;
   if (isLevel(tone)) {
     k = 1;
-    const s = scheme === 'dark' ? 1 : -1;
-    off = [s, s, s];
-    alpha = P.labels[tone][scheme];
+    const s = scheme === 'dark' ? 1 : -1, shift = P.labelOffsets?.[tone][scheme];
+    off = shift === undefined ? [s, s, s] : [s * shift, s * shift, s * shift];
+    alpha = shift === undefined ? P.labels[tone][scheme] : 1;
   } else {
     k = P.colourVibrancy.diagonal;
     const shift = P.colourVibrancy.shift[scheme];
     off = P.systemColors[tone][system].map((v) => Math.fround(v / 255) + shift);
     alpha = 1;
+    const proj = P.colourVibrancy.projection;
+    if (proj) {
+      const c = P.systemColors[tone][system].map((v) => f(v / 255)), max = Math.max(...c), sat = max > 0 ? f(f(max - Math.min(...c)) / max) : 0;
+      const t = f(proj.mix), x = f(proj.strength[scheme]), dark = scheme === 'dark', d = c.map((v) => f(1 - v));
+      const v = dark ? c : d, n = f(f(f(v[0] * v[0]) + f(v[1] * v[1])) + f(v[2] * v[2])), sum = f(f(d[0] + d[1]) + d[2]);
+      const w = dark ? c.map(() => f(f(x * t) / n)) : c.map((ci) => f(f(x * f(t + f(f(1 - t) * ci))) / n));
+      const m = new Float32Array(20);
+      for (let i = 0; i < 3; i++) {
+        for (let j = 0; j < 3; j++) m[j * 4 + i] = f(f((1 - sat) * (i === j ? k : 0)) + f(sat * f(w[i] * v[j])));
+        m[16 + i] = f(f((1 - sat) * off[i]) + f(sat * (dark ? c[i] : f(c[i] - f(sum * w[i])))));
+      }
+      m[15] = 1;
+      return m;
+    }
   }
   return new Float32Array([k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, 0, 0, 0, alpha, off[0], off[1], off[2], 0]);
 }
@@ -126,17 +163,23 @@ export function tintMatrix(tint: GlassTint, system: GlassScheme, material: Glass
   return columns(tintMatrixRows(tint, system, material, p));
 }
 
-export function disabledTintMatrix(system: GlassScheme, material: GlassScheme, p: Platform = IOS26_5): Float32Array {
-  const d = p.palette.disabled;
-  return columns(rowsForRGBA([...d.tint.map((v) => v / 255), d.alpha[system]], material, p));
+export function disabledTintMatrix(system: GlassScheme, material: GlassScheme, p: Platform = IOS26_5, tint?: GlassTint): Float32Array {
+  const d = p.palette.disabled, F = d.fill;
+  if (!F) return columns(rowsForRGBA([...d.tint.map((v) => v / 255), d.alpha[system]], material, p));
+  const [r, g, b, a] = tintRGBA(tint ?? 'blue', system, p), Y = [0.2126, 0.7152, 0.0722];
+  let l = tint ? Y[0] * r + Y[1] * g + Y[2] * b : srgbEncode(Y[0] * srgbLinear(r) + Y[1] * srgbLinear(g) + Y[2] * srgbLinear(b));
+  if (system !== 'dark' && l > F.whiteCap) l = F.whiteCap;
+  const e = l + F.ramp * (1 - l), k = 1 / (1 - F.gain * l), diag = f((1 - F.mix) / e * k), offset = f(((F.mix * l - 1) / e + 1) * k);
+  return columns([diag, 0, 0, 0, offset, 0, diag, 0, 0, offset, 0, 0, diag, 0, offset, 0, 0, 0, f(a * d.barAlpha[system] * (tint ? 1 : F.defaultAlpha)), 0]);
 }
 export function disabledLabel(scheme: GlassScheme, p: Platform = IOS26_5): string {
   const v = scheme === 'dark' ? 255 : 0;
   return `rgb(${v} ${v} ${v} / ${Math.fround(p.palette.labels['tertiary-label'][scheme] * p.palette.disabled.labelOpacity)})`;
 }
 
-export function barProminentLabel(scheme: GlassScheme): string {
-  return scheme === 'dark' ? 'rgb(0 0 0)' : 'rgb(255 255 255)';
+export function barProminentLabel(scheme: GlassScheme, p: Platform = IOS26_5): string {
+  const v = p.palette.barProminentLabel?.[scheme] ?? (scheme === 'dark' ? 0 : 255);
+  return `rgb(${v} ${v} ${v})`;
 }
 const ICC_Y = [0.2224884, 0.7168732, 0.0606079];
 const srgbLinear = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4), srgbEncode = (v: number) => (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);

@@ -2,7 +2,7 @@ import {fma32} from '../math.js';
 
 const f = Math.fround;
 
-export type SDFSurface = {rect: readonly number[]; cornerStyle: 0 | 1; cornerRadius?: number; bottomCornerRadius?: number};
+export type SDFSurface = {rect: readonly number[]; cornerStyle: 0 | 1; cornerRadius?: number; bottomCornerRadius?: number; scale?: readonly [number, number]};
 export type SDFKind = 'curve' | 'rect' | 'union' | 'unionRect';
 export type SDFDraw = {kind: SDFKind; vertices: Uint8Array; indices: Uint16Array; vertexUniform: Float32Array; uniform: Float32Array; scissor: number[]};
 export type SDFScene = {
@@ -42,7 +42,7 @@ export function sdfScene(scene: SDFScene): SDFDraw[] {
   if (!(padding >= 0)) throw new RangeError('nonnegative SDF outer padding required');
   const projection = rootProjectionReference ? orthographicProjection(size, origin) : null;
 
-  const draw = (kind: SDFKind, {rect: [cx, cy, width, height], cornerStyle, cornerRadius, bottomCornerRadius}: SDFSurface): SDFDraw => {
+  const draw = (kind: SDFKind, {rect: [cx, cy, width, height], cornerStyle, cornerRadius, bottomCornerRadius, scale = [1, 1]}: SDFSurface): SDFDraw => {
     const half = [width, height].map((v) => f(f(v + 2 * padding) * 0.5 - padding)), paddedHalf = [width, height].map((v) => f(f(v + 2 * padding) * 0.5));
     const top = f(Math.max(f(0.01), cornerRadius ?? Math.min(width, height) / 2));
     const bottom = cornerStyle === 1 && bottomCornerRadius !== undefined && f(bottomCornerRadius) !== top && bottomCornerRadius >= 0 ? f(bottomCornerRadius) : null;
@@ -56,7 +56,7 @@ export function sdfScene(scene: SDFScene): SDFDraw[] {
     const X = axis(0), Y = axis(1);
     const vertices = new Float32Array(192);
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
-      const rx = f((X.at[i] + cx + screenCenter[0]) * renderScale), ry = f((Y.at[j] + cy + screenCenter[1]) * renderScale), at = (j * 4 + i) * 12;
+      const rx = f((X.at[i] * scale[0] + cx + screenCenter[0]) * renderScale), ry = f((Y.at[j] * scale[1] + cy + screenCenter[1]) * renderScale), at = (j * 4 + i) * 12;
       vertices[at] = projection ? rx : f(rx - origin[0]); vertices[at + 1] = projection ? ry : f(ry - origin[1]); vertices[at + 3] = 1;
       vertices[at + 4] = X.sdf[i]; vertices[at + 5] = Y.sdf[j];
     }

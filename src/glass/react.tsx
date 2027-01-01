@@ -1,13 +1,15 @@
 import {createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, type RefObject} from 'react';
-import {applyTextParity, type GlyphMasks} from './parity';
 import {GlassRenderer, htmlInCanvasSupported, layoutBox, type GlassContainerRecord, type GlassMotion, type GlassRecord} from './renderer';
 import {containerMorph, Morph, type ContainerAnimation, type Entry, type MorphHost, type MorphSettings, type Place} from './morph';
 import {paletteVars, toneCSS, type GlassTint, type Tone} from './palette';
 import type {LensFrame} from './lensGPU';
 import {hasIconFallback, IconFallback} from './iconFallback';
 import {IOS26_5, type Platform} from './platform/index.ts';
-export {IOS26_5, IOS26_5_TINTED, derivePlatform, type Platform} from './platform/index.ts';
+import {resolvePlatform} from './platform/derive.ts';
+import type {PageSwitch, PlatformInput} from './platform/types.ts';
+export {IOS26_5, IOS26_5_TINTED, IOS27_2, ios27_2TintAmount, derivePlatform, type Platform} from './platform/index.ts';
 import './glass.css';
+import {present} from './frame';
 
 class Registry {
   root: HTMLElement | null = null;
@@ -18,8 +20,6 @@ class Registry {
   invalidate() {
     this.renderer?.invalidate();
   }
-  relayout: (() => void) | null = null;
-  parityGlyphs = false;
   glasses = (): GlassRecord[] => [...this.records];
   resizeListeners = new Set<() => void>();
 }
@@ -28,13 +28,16 @@ class Registry {
 export interface IconSet {
   base: string;
   scale: number;
-  entries: Record<string, {file: string; frame: [number, number]; layer?: [number, number]; size: [number, number]; titleOffset?: number; lone?: [number, number]; shapes?: {x: number; y: number; rule: string; d: string}[];
+  entries: Record<string, {file: string; frame: [number, number]; layer?: [number, number]; size: [number, number]; titleOffset?: number; lone?: [number, number]; loneHost?: number; cell?: [number, number]; shapes?: {x: number; y: number; rule: string; d: string}[];
+    raw?: number;
     center?: number;
-    scale?: number}>;
+    scale?: number;
+    label?: number; host?: number}>;
 }
 
 const RegistryCtx = createContext<Registry | null>(null);
 const EnvCtx = createContext<{dark: boolean; platform: Platform; iconSet: IconSet | null; dpr: number} | null>(null);
+const MaterialCtx = createContext<Platform | null>(null);
 
 function subscribeDpr(onChange: () => void) {
   if (typeof window === 'undefined') return () => {};
@@ -72,14 +75,16 @@ export interface GlassRootProps {
   className?: string;
   /** Dark appearance: the glass's material and labels for a dark page. Default false. */
   dark?: boolean;
-  /** Layout adjustments that place text as the native renderer does (baselines, weights), for pixel comparison; `{glyphs}` draws text from supplied glyph masks. Off by default. @internal */
-  parity?: boolean | {glyphs?: GlyphMasks};
   /** Bitmap icons by name: a string `icon` on a button, bar item, menu row or tab draws its entry, and the library's own chrome (back chevron, search, checkmarks) uses it when it has the icon, Material Symbols otherwise. */
   iconSet?: IconSet;
   /** Rendered instead where the glass can't run (no HTML-in-Canvas or WebGPU, or no GPU device). Default nothing. */
   unsupported?: ReactNode;
-  /** The glass as data: `IOS26_5` (default), `IOS26_5_TINTED`, or one made from them with `derivePlatform`. */
-  platform?: Platform;
+  /** Defaults to `IOS26_5`. Use `IOS26_5_TINTED` for Tinted, or try the experimental
+   *  `IOS27_2` and `ios27_2TintAmount(amount)` profiles. Customize a profile with `derivePlatform`. */
+  platform?: PlatformInput;
+  /** Live glass tint on iOS 27.2, clamped to 0–1. Omit to use the platform's tint (0.5 on IOS27_2).
+   *  Nested roots inherit it unless they specify their own platform or amount. Ignored on iOS 26.5. */
+  tintAmount?: number;
   /** Called once, when the root has drawn its first frame (its page and glass on screen): the moment to take away a loading screen. Not called where the glass can't run (`unsupported`). */
   onFirstFrame?: () => void;
   /** SwiftUI's horizontal size class: 'compact' (a phone's: a tab bar at the bottom, a sheet attached to the bottom edge) or 'regular' (an iPad's: a tab bar at the top, a sheet floating as a form). Default from the root's own width, regular from 668 CSS px (as an iPad window's); nested roots inherit their parent's. */
@@ -102,7 +107,8 @@ export function useGlassIdiom(): Idiom {
 }
 export const SAFE_AREA: Record<Idiom, [number, number, number, number]> = {phone: [62, 0, 34, 0], pad: [0, 0, 25, 0]};
 export function useSafeArea(given?: [number, number, number, number]): [number, number, number, number] {
-  return given ?? SAFE_AREA[useContext(IdiomCtx)];
+  const idiom = useContext(IdiomCtx), padBottom = useGlassPlatform().padSafeBottom;
+  return given ?? (idiom === 'pad' && padBottom !== undefined ? [0, 0, padBottom, 0] : SAFE_AREA[idiom]);
 }
 
 const TouchCtx = createContext<'none' | 'pan-y'>('none');
@@ -128,6 +134,10 @@ export function useRootResize(active: boolean, onResize: () => void) {
     return () => { registry.resizeListeners.delete(fn); };
   }, [active, registry]);
 }
+export function useSwitchPages() {
+  const registry = useContext(RegistryCtx);
+  return useCallback((host: HTMLElement, spec: PageSwitch, at: number) => registry?.renderer?.switchPages(host, spec, at) ?? null, [registry]);
+}
 export function useCrossfadeResize() {
   const registry = useContext(RegistryCtx);
   return useCallback((durationMs = 100) => { registry?.renderer?.crossfadeResize(durationMs); }, [registry]);
@@ -142,9 +152,15 @@ const onClient = () => true, onServer = () => false;
 /** The root of a page (or an embedded screen, when nested inside another `<GlassRoot>`) with glass: a canvas the size of its box that the browser draws the subtree into (HTML-in-Canvas), every `<Glass>` inside drawn over it by WebGPU. Nested `<GlassRoot>`s render offscreen on the shared GPUDevice and are composited directly by their parent root, isolating layout, caching, portals and appearance. Renders on the client only: on a server, and in the hydration's first pass, an empty box with its `className` and `style`. */
 export function GlassRoot(props: GlassRootProps) {
   const parentRegistry = useContext(RegistryCtx), parentEnv = useContext(EnvCtx), inheritedSizeClass = useContext(SizeClassCtx), inheritedIdiom = useContext(IdiomCtx);
-  const {children, style, className, parity = false, unsupported = null, onFirstFrame, radius} = props;
+  const {children, style, className, unsupported = null, onFirstFrame, radius} = props;
   const dark = props.dark ?? parentEnv?.dark ?? false;
-  const platform = props.platform ?? parentEnv?.platform ?? IOS26_5;
+  const input = props.platform ?? parentEnv?.platform ?? IOS26_5;
+  const platform = useMemo(() => resolvePlatform(input), [input]);
+  const parentMaterial = useContext(MaterialCtx);
+  const {tintAmount} = props;
+  const inherited = props.platform === undefined && tintAmount === undefined ? parentMaterial : null;
+  const material = useMemo(() => tintAmount === undefined ? inherited ?? platform
+    : platform.withTintAmount?.(platform, tintAmount) ?? platform, [platform, inherited, tintAmount]);
   const iconSet = props.iconSet ?? parentEnv?.iconSet ?? null;
   const ownDpr = useSyncExternalStore(parentEnv ? noSubscription : subscribeDpr, readDpr, serverDpr);
   const dpr = parentEnv?.dpr ?? ownDpr;
@@ -158,9 +174,12 @@ export function GlassRoot(props: GlassRootProps) {
   const [failed, setFailed] = useState(() => !htmlInCanvasSupported());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  registry.dark = dark;
-  registry.platform = platform;
   const envValue = useMemo(() => ({dark, platform, iconSet, dpr}), [dark, platform, iconSet, dpr]);
+  useLayoutEffect(() => {
+    registry.dark = dark;
+    registry.platform = material;
+    registry.invalidate();
+  }, [dark, material, dpr, registry]);
 
   useLayoutEffect(() => {
     if (!parentRegistry || failed || !isClient) return;
@@ -182,7 +201,7 @@ export function GlassRoot(props: GlassRootProps) {
     let cancelled = false;
     GlassRenderer.create(canvas, {
       root: () => registry.root, glasses: registry.glasses, dark: () => registry.dark, platform: () => registry.platform,
-      placed: () => registry.relayout?.(), drawn: () => firstFrame.current?.(),
+      drawn: () => firstFrame.current?.(),
       nested: parentRegistry ? {onRender: () => parentRegistry.invalidate()} : undefined,
     })
       .then((r) => {
@@ -213,40 +232,15 @@ export function GlassRoot(props: GlassRootProps) {
     };
   }, [failed, isClient, registry, parentRegistry]);
 
-  useLayoutEffect(() => registry.invalidate(), [dark, platform, dpr, registry]);
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    if (!parity || !root) return;
-    const glyphs = typeof parity === 'object' ? parity.glyphs ?? null : null;
-    registry.parityGlyphs = !!glyphs;
-    let undo = () => {};
-    let retries = 0;
-    const apply = () => {
-      undo();
-      const u = applyTextParity(root, devicePixelRatio, glyphs);
-      undo = u;
-      mo.takeRecords();
-      registry.invalidate();
-      if (u.unplaced && retries++ < 60) registry.relayout?.(); else if (!u.unplaced) retries = 0;
-    };
-    const mo = new MutationObserver(apply);
-    apply();
-    document.fonts.ready.then(apply);
-    mo.observe(root, {childList: true, characterData: true, subtree: true});
-    const ro = new ResizeObserver(apply);
-    ro.observe(root);
-    let queued = 0;
-    registry.relayout = () => { if (!queued) queued = requestAnimationFrame(() => { queued = 0; apply(); }); };
-    return () => { mo.disconnect(); ro.disconnect(); cancelAnimationFrame(queued); registry.relayout = null; registry.parityGlyphs = false; undo(); };
-  }, [parity, isClient, registry]);
-  if (!isClient) return <div className={className} style={style} />;
   injectPaletteStyle();
   if (failed) return <>{unsupported}</>;
 
   const clipRound = radius === undefined ? undefined : Array.isArray(radius) ? radius.join(' ') : `${radius} ${radius} ${radius} ${radius}`;
   const page = (
     <div ref={rootRef} {...drawable} className={className} style={{position: 'relative', width: '100%', height: '100%', overflow: 'hidden', '--lg-focus-ring': `rgb(${platform.palette.systemColors.blue[dark ? 'dark' : 'light'].join(' ')})`} as CSSProperties}>
-      <IdiomCtx.Provider value={idiom}><SizeClassCtx.Provider value={horizontalSizeClass}>{children}</SizeClassCtx.Provider></IdiomCtx.Provider>
+      <MaterialCtx.Provider value={material}>
+        <IdiomCtx.Provider value={idiom}><SizeClassCtx.Provider value={horizontalSizeClass}>{children}</SizeClassCtx.Provider></IdiomCtx.Provider>
+      </MaterialCtx.Provider>
     </div>
   );
   return (
@@ -260,11 +254,6 @@ export function GlassRoot(props: GlassRootProps) {
   );
 }
 
-export function useLayoutChanged(): () => void {
-  const registry = useContext(RegistryCtx);
-  return () => registry?.relayout?.();
-}
-
 export function useGlassPage(): () => HTMLElement | null {
   const registry = useContext(RegistryCtx);
   return () => registry?.root ?? null;
@@ -274,18 +263,13 @@ export function useGlassPage(): () => HTMLElement | null {
 export function useGlassScheme(): 'light' | 'dark' {
   return useContext(EnvCtx)?.dark ? 'dark' : 'light';
 }
-/** The enclosing `<GlassRoot>`'s platform (`IOS26_5` outside one). */
+/** The enclosing `<GlassRoot>`'s selected platform (`IOS26_5` outside one). A live `tintAmount` affects drawing only. */
 export function useGlassPlatform(): Platform {
   return useContext(EnvCtx)?.platform ?? IOS26_5;
 }
 export function useGlassDpr(): number {
   return useContext(EnvCtx)?.dpr ?? readDpr();
 }
-export function useParityGlyphs(): () => boolean {
-  const registry = useContext(RegistryCtx);
-  return () => !!registry?.parityGlyphs;
-}
-
 export function useGlassPose(): (el: Element | null) => GlassRecord['pose'] | undefined {
   const registry = useContext(RegistryCtx);
   return (el) => { if (el) for (const r of registry?.records ?? []) if (r.el === el) return r.pose; return undefined; };
@@ -299,8 +283,30 @@ export function useGlassMotion(): (el: Element | null) => GlassMotion | undefine
 export function useGlassFlexReset(): (el: Element | null) => GlassRecord['pose'] | undefined {
   const registry = useContext(RegistryCtx);
   return (el) => {
-    if (el) for (const r of registry?.records ?? []) if (r.el === el) { const p = r.pose; r.flex = undefined; r.pose = undefined; registry?.invalidate(); return p; }
+    if (el) for (const r of registry?.records ?? []) if (r.el === el) {
+      const p = r.pose;
+      r.pressGate = undefined; r.glowFlex = undefined; r.flex = undefined; r.pose = undefined;
+      registry?.invalidate();
+      return p;
+    }
     return undefined;
+  };
+}
+
+export function useGlassMenuSourceScale(): (el: Element | null) => number {
+  const registry = useContext(RegistryCtx);
+  return (el) => {
+    const r = el && registry ? [...registry.records].find((q) => q.el === el) : undefined, root = registry?.root;
+    return r && root && registry?.renderer ? registry.renderer.menuSourceScale(r, root as HTMLElement) : 1;
+  };
+}
+
+export function useGlassMenuAnchorScale(): (el: Element | null) => number {
+  const registry = useContext(RegistryCtx);
+  return (el) => {
+    const g = el && registry ? [...registry.records].find((q) => q.el === el) : undefined;
+    const root = registry?.root;
+    return g?.flex && !g.flex.idle && root && registry?.renderer ? registry.renderer.menuSourceScale(g, root as HTMLElement) : 1;
   };
 }
 
@@ -334,11 +340,16 @@ function containerHost(registry: Registry, morph: () => Morph): MorphHost {
       while (a && !live.every((e) => a!.contains(e.el))) a = a.parentElement;
       if (!a || !root || a === root) return [0, 0];
       const b = layoutBox(a, root);
-      return [b.w, b.h];
+      return [b.w, b.h, b.x, b.y];
     },
     invalidate: () => registry.invalidate(),
+    apart: (e, progress) => {
+      if (progress === null) delete e.el!.dataset.lgOwnGlass; else e.el!.dataset.lgOwnGlass ??= `apart ${++aparts}`;
+      present(e.el!, {glass: progress !== null && progress < 1 ? progress : undefined});
+    },
   };
 }
+let aparts = 0;
 
 /** Props of `GlassContainer`. */
 export interface GlassContainerProps {
@@ -353,36 +364,39 @@ export interface GlassContainerProps {
   /** The element whose paint is the members' backdrop. @internal */
   backdrop?: RefObject<HTMLElement | null>;
   /** A container whose union and material are driven per frame by its caller. @internal */
-  live?: {spacing: number; gaussian?: number; material?: {size: [number, number]; progress: number; from?: [number, number] | null; rim?: number; split?: {kind: 'button' | 'bar'; progress: number} | null} | null; scheme?: 'light' | 'dark' | null; copies?: [number, number] | null};
+  live?: Omit<GlassContainerRecord, 'backdrop'>;
 }
 
 /** Draws its `<Glass>` members as one glass: one backdrop, one adaptive material, their shapes smoothly merged where they come close. It adds no DOM: members keep their own CSS layout. Regular and clear members form separate glasses. */
 export function GlassContainer(props: GlassContainerProps) {
   const {spacing = 8, animation = 'default', settings, backdrop, live, children} = props;
-  const registry = useContext(RegistryCtx);
+  const registry = useContext(RegistryCtx), {morphCloseHop, morphMaterializesApart} = useGlassPlatform(), rules = {closeHop: !!morphCloseHop, apart: !!morphMaterializesApart};
   const [record] = useState<GlassContainerRecord & {morph?: Morph; touch?: () => void}>(() => {
     const r: GlassContainerRecord & {morph?: Morph; touch?: () => void} = {spacing};
     if (animation !== null && registry) {
-      const m: Morph = r.morph = new Morph(containerHost(registry, (): Morph => m), settings ?? containerMorph(spacing));
+      const m: Morph = r.morph = new Morph(containerHost(registry, (): Morph => m), settings ?? {...containerMorph(spacing), ...rules});
       let queued = false;
       r.touch = () => { if (queued || m.dead) return; queued = true; queueMicrotask(() => { queued = false; m.change(); }); };
     }
     return r;
   });
   if (record.morph) {
-    record.morph.animation = animation; record.morph.settings = settings ?? containerMorph(spacing);
+    record.morph.animation = animation; record.morph.settings = settings ?? {...containerMorph(spacing), ...rules};
     for (const e of record.morph.entries) if (!e.leaving) e.snap = e.read() ?? e.snap;
   }
   const seen = useRef<{values: string; backdrop: HTMLElement | null | undefined}>({values: '', backdrop: undefined});
   useLayoutEffect(() => {
     if (live) {
+      record.menuSource = live.menuSource;
       Object.defineProperty(record, 'spacing', {get: () => live.spacing, configurable: true});
       Object.defineProperty(record, 'gaussian', {get: () => live.gaussian ?? 0, configurable: true});
       Object.defineProperty(record, 'material', {get: () => live.material ?? null, configurable: true});
       Object.defineProperty(record, 'scheme', {get: () => live.scheme ?? null, configurable: true});
       Object.defineProperty(record, 'copies', {get: () => live.copies ?? null, configurable: true});
+    } else {
+      for (const k of ['spacing', 'gaussian', 'material', 'scheme', 'copies'] as const) if (Object.getOwnPropertyDescriptor(record, k)?.get) delete (record as Partial<typeof record>)[k];
+      record.spacing = spacing;
     }
-    if (!live) record.spacing = spacing;
     record.backdrop = backdrop?.current ?? null;
     record.touch?.();
     const now = JSON.stringify([record.spacing, record.gaussian, record.material, record.scheme, record.copies]);
@@ -451,6 +465,30 @@ export function forwardCapturedClick(e: React.MouseEvent<HTMLElement>, from: Ele
   return true;
 }
 
+const hasPress = (r: GlassRecord) => !!(r.flex?.active || r.pressGate || r.glowFlex?.active);
+
+function watchButtonPan(el: HTMLElement, pointerId: number, update: (type: 'move' | 'up', point: Touch, time: number) => void) {
+  const abort = new AbortController(), options = {passive: true, signal: abort.signal};
+  let finger: number | undefined, scrolling = false;
+  el.addEventListener('touchstart', e => {
+    if (e.touches.length === 1) finger = e.touches[0].identifier;
+  }, {...options, once: true});
+  const follow = (e: TouchEvent) => {
+    const point = Array.from(e.changedTouches).find(t => t.identifier === finger);
+    if (!point) return;
+    const end = e.type !== 'touchmove';
+    if (end) abort.abort();
+    if (scrolling) update(end ? 'up' : 'move', point, e.timeStamp);
+  };
+  el.addEventListener('touchmove', follow, options);
+  el.addEventListener('touchend', follow, options);
+  el.addEventListener('touchcancel', follow, options);
+  return {
+    takeOver: (id: number) => scrolling = id === pointerId && finger !== undefined && !abort.signal.aborted,
+    stop: () => abort.abort(),
+  };
+}
+
 /** A piece of glass inside `<GlassRoot>`: lay it out with CSS like any element; it refracts, blurs and tints what is drawn behind it, and its children draw on top of it. */
 export function Glass(props: GlassProps) {
   const {radius = 'capsule', bottomRadius, shape, tracksLuma, snap, corner = 'continuous', variant = 'regular', interactive = false, tint, prominent = false, disabled = false, bar = false, flex, shapeOnly, lens, union, motion: given, glassId, namespace, transition = 'matchedGeometry', style, className, children, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onLostPointerCapture, ref: outer, ...rest} = props;
@@ -464,6 +502,7 @@ export function Glass(props: GlassProps) {
     if (typeof outer === 'function') outer(el); else if (outer) (outer as RefObject<HTMLDivElement | null>).current = el;
   }, [outer]);
   const record = useRef<GlassRecord | null>(null);
+  const pan = useRef<ReturnType<typeof watchButtonPan> | null>(null);
   const cm = container?.morph, [own] = useState<GlassMotion>(() => ({scale: [1, 1], translation: [0, 0], shape: 1})), motion = given ?? (cm ? own : undefined);
   const member = useRef<Entry | null>(null);
   if (cm && member.current) member.current.snap = member.current.read() ?? member.current.snap;
@@ -477,6 +516,7 @@ export function Glass(props: GlassProps) {
     member.current = m;
     if (m) cm!.entries.add(m);
     return () => {
+      pan.current?.stop();
       registry.records.delete(r);
       if (m) {
         cm!.entries.delete(m);
@@ -506,9 +546,10 @@ export function Glass(props: GlassProps) {
     if (changed) registry.invalidate();
   });
 
+  const canPress = interactive && (!disabled || bar);
   const touch = (type: 'down' | 'move' | 'up', e: ReactPointerEvent<HTMLDivElement>) => {
     const r = record.current;
-    if (!r || !interactive || (disabled && !bar)) return;
+    if (!r || !(type === 'down' ? canPress : hasPress(r))) return;
     registry.renderer?.touch(r, type, e.clientX, e.clientY, e.timeStamp);
   };
   const pressed = useRef<number | null>(null);
@@ -521,11 +562,19 @@ export function Glass(props: GlassProps) {
       {...drawable}
       {...rest}
       className={`lg-glass ${className ?? ''}`}
-      style={{...(interactive && (!disabled || bar) ? {touchAction} : null), ...style}}
+      style={{...(canPress ? {touchAction} : null), ...style}}
       onPointerDown={(e) => {
-        if (interactive && (!disabled || bar)) { e.currentTarget.setPointerCapture(e.pointerId); pressed.current = e.pointerId; downOn.current = e.target as Element; }
+        if (canPress) { e.currentTarget.setPointerCapture(e.pointerId); pressed.current = e.pointerId; downOn.current = e.target as Element; }
         delete e.currentTarget.dataset.lgHanded;
         touch('down', e);
+        if (canPress && e.isPrimary && e.pointerType === 'touch' && touchAction === 'pan-y' && e.currentTarget.hasAttribute('data-lg-button')) {
+          const origin: [number, number] = [e.clientX, e.clientY];
+          pan.current?.stop();
+          pan.current = watchButtonPan(e.currentTarget, e.pointerId, (type, point, time) => {
+            const r = record.current;
+            if (r && hasPress(r)) registry.renderer?.touch(r, type, point.clientX, point.clientY, time, origin);
+          });
+        }
         onPointerDown?.(e);
       }}
       onPointerMove={(e) => {
@@ -541,7 +590,7 @@ export function Glass(props: GlassProps) {
       onPointerCancel={(e) => {
         if (pressed.current === e.pointerId) pressed.current = null;
         delete e.currentTarget.dataset.lgHanded;
-        touch('up', e);
+        if (!pan.current?.takeOver(e.pointerId)) touch('up', e);
         onPointerCancel?.(e);
       }}
       onClickCapture={(e) => { forwardClick(e); rest.onClickCapture?.(e); }}

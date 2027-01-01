@@ -15,6 +15,12 @@ export function packKeyFill({key, fill, curvature, distanceOffset}: {key: Light;
   return new Float32Array([...light(key), ...light(fill), f(curvature), f(distanceOffset), ...key.color, ...fill.color]);
 }
 
+export function packDiffuse(highlight: Float32Array, {height, amount, spread, keyAmount, fillAmount}: {height: number; amount: number; spread: number; keyAmount: number; fillAmount: number},
+  keySpread: number, fillSpread: number) {
+  const bias = (a: number) => f(1 / f(f(amount) * f(a)) - 2), cone = (s: number) => f(Math.cos(f(f(spread) * f(s))));
+  return new Float32Array([f(f(height) * highlight[0]), cone(keySpread), bias(keyAmount), f(f(height) * highlight[5]), cone(fillSpread), bias(fillAmount), 1, 0]);
+}
+
 
 type Record = {d: number[]; opacity: number; controls: number[]; colors: (number[] | null)[]};
 type Highlights = {hdr: number; inset: number; key: Record; fill: Record};
@@ -46,8 +52,8 @@ function blend(entries: {colorScheme: 'light' | 'dark'; weight: number}[], rim: 
   return out.hdr === 0 && out.inset === 0 && empty(out.key) && empty(out.fill) ? null : out;
 }
 const columns = (m: readonly number[]) => new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)]));
-export function rimRecipe(entries: {colorScheme: 'light' | 'dark'; weight: number}[], platform: Platform = IOS26_5) {
-  const h = blend(entries, platform.highlight.rim);
+export function rimRecipe(entries: {colorScheme: 'light' | 'dark'; weight: number}[], platform: Platform = IOS26_5, variant: string = 'regular') {
+  const h = blend(entries, (variant === 'clear' && platform.highlight.variants?.clear) || platform.highlight.rim);
   if (!h) return null;
   const k = h.key;
   if (k.colors[0] !== null || k.colors[2] !== null) throw new RangeError('only regular middle fill color is supported');
@@ -57,7 +63,7 @@ export function rimRecipe(entries: {colorScheme: 'light' | 'dark'; weight: numbe
   matrix = quantizeMatrix(matrix);
   const light = (s: Record, angle: number): Light => ({height: s.d[0], heightScale: 1, heightOffset: 0, spread: s.d[1], spreadScale: 1, spreadOffset: 0, amount: s.d[3], color: [1, 1, 1, s.opacity], angle});
   const {angles} = platform.highlight;
-  return {matrix, clamp: 1, preserveHue: 0, columns: columns(matrix),
+  return {matrix, clamp: 1, preserveHue: 0, columns: columns(matrix), diffuse: platform.highlight.diffuse ? {...platform.highlight.diffuse, keyAmount: k.d[3], fillAmount: h.fill.d[3]} : null,
     highlight: packKeyFill({key: light(k, angles.key), fill: light(h.fill, angles.fill), curvature: k.d[2], distanceOffset: 0})};
 }
 
@@ -66,7 +72,33 @@ export const KEY_FILL_WGSL = `
 struct KeyFillUniforms {
   p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>,
   color0: vec4<f32>, color1: vec4<f32>,
+  p3: vec4<f32>, p4: vec4<f32>,
 };
+fn keyFillDiffuseBand(depth:f32, width:f32, aa:f32)->f32 {
+  return (1.0-clamp(depth/width,0.0,1.0))
+    *clamp(depth/aa+0.5,0.0,1.0)
+    *clamp((width-depth)/aa+0.5,0.0,1.0);
+}
+fn keyFillCone(d:f32, cosSpread:f32)->f32 {
+  return clamp((d-cosSpread)/max(1.0-cosSpread,0.0000009999999974752427),0.0,1.0);
+}
+fn keyFillWeight(x:f32, bias:f32)->f32 {
+  return x/max(1.0+(1.0-x)*bias,0.0000009999999974752427);
+}
+fn keyFillDiffuseHighlight(sdf:vec4<f32>, u:KeyFillUniforms)->vec4<f32> {
+  let inverseLength=1.0/sqrt(dot(sdf.yz,sdf.yz));
+  let normal=sdf.yz*inverseLength;
+  let depth=select(1.0,inverseLength,u.p4.z!=0.0)*(-(u.p2.w+sdf.x));
+  let d=dot(vec2<f32>(u.p0.w,u.p1.x),normal);
+  let aa=max(fwidth(depth),0.00009999999747378752);
+  let key=keyFillBand(depth,u.p0.x,aa,u.p2.z)*keyFillCone(d,u.p0.y);
+  let fill=keyFillBand(depth,u.p1.y,aa,u.p2.z)*keyFillCone(-d,u.p1.z);
+  let diffuseKey=keyFillDiffuseBand(depth,u.p3.x,aa)*keyFillCone(d,u.p3.y);
+  let diffuseFill=keyFillDiffuseBand(depth,u.p3.w,aa)*keyFillCone(-d,u.p4.x);
+  if(fill+key+diffuseKey+diffuseFill < 0.0000009999999974752427 || depth < -5.0){discard;}
+  return (keyFillWeight(key,u.p0.z)+keyFillWeight(diffuseKey,u.p3.z))*u.color0
+    +(keyFillWeight(fill,u.p1.w)+keyFillWeight(diffuseFill,u.p4.y))*u.color1;
+}
 fn keyFillBand(depth:f32, width:f32, aa:f32, curvature:f32)->f32 {
   let t=clamp(depth/width,0.0,1.0);
   let hard=select(0.0,1.0,t<1.0);
@@ -81,6 +113,7 @@ fn keyFillHighlight(sdf:vec4<f32>, u:KeyFillUniforms)->vec4<f32> {
     let alpha=clamp((depth-u.p0.x)/(u.p0.y-u.p0.x),0.0,1.0)*u.p0.w;
     return vec4<f32>(alpha);
   }
+  if(u.p3.x != 0.0 || u.p3.w != 0.0){ return keyFillDiffuseHighlight(sdf,u); }
   let normal=sdf.yz*inverseLength;
   let depth=-(sdf.x+u.p2.w)*inverseLength;
   let aa=max(fwidth(depth),0.00009999999747378752);
@@ -119,7 +152,7 @@ fn vibrantColorMatrixSourceOver(source:vec4<f32>,background:vec4<f32>,u:Vibrancy
 
 const RASTER = `
  struct VertexUniform{mvp:mat4x4<f32>,texmat:vec4<f32>};
- struct MaterialUniform{lanes:array<vec4<f32>,23>};
+ struct MaterialUniform{lanes:array<vec4<f32>,25>};
  struct VertexOut{@builtin(position) position:vec4<f32>,@location(0) @interpolate(linear,center) uv:vec2<f32>};
  @group(0) @binding(0) var<uniform> vertex:VertexUniform;
  @group(0) @binding(1) var<uniform> material:MaterialUniform;
@@ -132,16 +165,16 @@ const RASTER = `
  }
  @fragment fn rasterHighlightFragment(v:VertexOut)->@location(0) vec4<f32>{
   let sdf=textureSampleBias(source,sourceSampler,v.uv,lod.x);
-  let h=keyFillHighlight(sdf,KeyFillUniforms(material.lanes[17],material.lanes[18],material.lanes[19],material.lanes[20],material.lanes[21]))*(1.0-lod.y);
+  let h=keyFillHighlight(sdf,KeyFillUniforms(material.lanes[17],material.lanes[18],material.lanes[19],material.lanes[20],material.lanes[21],material.lanes[23],material.lanes[24]))*(1.0-lod.y);
   let columns=VibrancyUniform(array<vec4<f32>,5>(material.lanes[6],material.lanes[7],material.lanes[8],material.lanes[9],material.lanes[10]));
   return vibrantColorMatrixSourceOver(h,textureLoad(destination,vec2<i32>(v.position.xy),0),columns,material.lanes[11].x,material.lanes[11].y);
  }`;
 const ANALYTIC = `
-  struct HighlightParams {lanes: array<vec4<f32>, 23>};
+  struct HighlightParams {lanes: array<vec4<f32>, 25>};
   @group(0) @binding(3) var<uniform> highlight: HighlightParams;
   @group(0) @binding(4) var backdrop: texture_2d<f32>;
   fn shade(v: VertexOut, sdf: vec4<f32>) -> vec4<f32> {
-    let h = keyFillHighlight(sdf, KeyFillUniforms(highlight.lanes[17], highlight.lanes[18], highlight.lanes[19], highlight.lanes[20], highlight.lanes[21])) * (1.0 - highlight.lanes[22].y);
+    let h = keyFillHighlight(sdf, KeyFillUniforms(highlight.lanes[17], highlight.lanes[18], highlight.lanes[19], highlight.lanes[20], highlight.lanes[21], highlight.lanes[23], highlight.lanes[24])) * (1.0 - highlight.lanes[22].y);
     let columns = VibrancyUniform(array<vec4<f32>, 5>(highlight.lanes[6], highlight.lanes[7], highlight.lanes[8], highlight.lanes[9], highlight.lanes[10]));
     return vibrantColorMatrixSourceOver(h, textureLoad(backdrop, vec2<i32>(v.position.xy), 0), columns, highlight.lanes[11].x, highlight.lanes[11].y);
   }

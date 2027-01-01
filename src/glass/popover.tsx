@@ -1,10 +1,10 @@
-import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode} from 'react';
+import {useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode} from 'react';
 import {Dialog} from '@base-ui/react/dialog';
-import {Glass, GlassLayer, useGlassDpr, useGlassIdiom, useGlassPage, useGlassScheme, useGlassSizeClass, useRootResize, Vibrant, useSafeArea} from './react';
+import {Glass, GlassLayer, useGlassDpr, useGlassIdiom, useGlassPage, useGlassPlatform, useGlassScheme, useGlassSizeClass, useRootResize, Vibrant, useSafeArea} from './react';
 import {popoverShadowURL} from './popoverShadow';
-import {addTicker, commit, frameNow, present} from './frame';
+import {addTicker, commit, frameNow, present, unpresent} from './frame';
 import {layoutBox} from './renderer';
-import {ALERT_INK, capsuleFill, lineCount, useActionPress, type AlertAction} from './alert';
+import {ActionText, ALERT_INK, AlertText, capsuleFill, lineCount, PressFill, useActionPress, type AlertAction} from './alert';
 import {Sheet} from './sheet';
 
 export const POPOVER = {radius: 34, arrow: 13, width: 240};
@@ -12,6 +12,12 @@ const K = [37.00876055902999, 29.52583609814208, 21.47078895625375, 2.5469871867
 const EXPANSION = 1.528665;
 
 type Cmd = [string, ...number[]];
+function dismissingPath(width: number, h: number, H: number, F: number, direction: 'up' | 'down' | 'left' | 'right' | 'none', offset: number): string {
+  const m = H > F ? 36 + (H - h) / (H - F) : 37, k = [(width + 2 * m) / (width + 74), (h + 2 * m) / (F + 74)];
+  let i = 0;
+  return popoverPath(width, F, direction, offset).replace(/-?\d+(?:\.\d+)?(?:e-?\d+)?/g, (v) => String((+v + 37) * k[i++ % 2] - m));
+}
+
 export function popoverPath(width: number, height: number, direction: 'up' | 'down' | 'left' | 'right' | 'none', offset = 0, radius = POPOVER.radius): string {
   const p: Cmd[] = [];
   if (direction === 'none' && Math.min(width, height) < 2 * radius * EXPANSION) p.push(...smallNoArrow(width, height));
@@ -73,18 +79,20 @@ function smallNoArrow(W: number, H: number): Cmd[] {
 }
 
 const DIRS: Record<number, 'up' | 'down' | 'left' | 'right'> = {1: 'up', 2: 'down', 4: 'left', 8: 'right'};
+const marginsOf = ({popoverMargin: m}: {popoverMargin?: number}, safe: readonly number[]) =>
+  m === undefined ? undefined : safe.map((v) => Math.max(0, m - v)) as [number, number, number, number];
 const roundAway = (x: number) => Math.sign(x) * Math.floor(Math.abs(x) + .5);
 export function placePopover(
   source: {x: number; y: number; w: number; h: number},
   content: [number, number],
   safe: [number, number, number, number],
   permitted = 15,
-  options?: {canOverlap?: boolean; margins?: [number, number, number, number]},
+  options?: {canOverlap?: boolean; margins?: [number, number, number, number]; scale?: number},
 ) {
   const [sx, sy, sw, sh] = [source.x, source.y, source.w, source.h], [cw, ch] = content;
   const [mt, mr, mb, ml] = options?.margins ?? [10, 10, 10, 10], canOverlap = options?.canOverlap ?? true;
   const [ax, ay, aw, ah] = [safe[0] + ml, safe[1] + mt, Math.max(0, safe[2] - ml - mr), Math.max(0, safe[3] - mt - mb)], A = POPOVER.arrow;
-  const mx = sx + sw / 2, my = sy + sh / 2;
+  const mx = sx + sw / 2, my = sy + sh / 2, scale = options?.scale ?? 1, origin = (v: number) => roundAway(v * scale) / scale;
   const vx = sx + Math.floor(sw / 2) - Math.floor(cw / 2), hy = sy + Math.floor(sh / 2) - Math.floor(ch / 2);
   const candidates: Record<number, number[]> = {1: [vx, sy + sh, cw, ch + A], 2: [vx, sy - ch - A, cw, ch + A], 4: [sx + sw, hy, cw + A, ch], 8: [sx - cw - A, hy, cw + A, ch]};
   const regions: Record<number, number[]> = canOverlap
@@ -104,11 +112,16 @@ export function placePopover(
     if (roundAway(area) > roundAway(bestArea)) { bestArea = area; best = {d, c, r}; }
   }
   if (!best) {
+    if (!canOverlap) {
+      const x = Math.max(ax, Math.min(ax + aw - sw, sx));
+      const y = Math.max(ay, Math.min(ay + ah - sh, sy));
+      return {direction: 'none' as const, x, y, w: cw, h: ch, offset: 0};
+    }
     const w = Math.min(cw, aw), h = Math.min(ch, ah);
-    return {direction: 'none' as 'up' | 'down' | 'left' | 'right' | 'none', x: roundAway(Math.max(ax, Math.min(ax + aw - w, Math.floor(mx - w / 2)))), y: roundAway(Math.max(ay, Math.min(ay + ah - h, Math.floor(my - h / 2)))), w, h, offset: 0};
+    return {direction: 'none' as 'up' | 'down' | 'left' | 'right' | 'none', x: origin(Math.max(ax, Math.min(ax + aw - w, Math.floor(mx - w / 2)))), y: origin(Math.max(ay, Math.min(ay + ah - h, Math.floor(my - h / 2)))), w, h, offset: 0};
   }
   const {c, r} = best, w = Math.min(c[2], r[2]), h = Math.min(c[3], r[3]), x = Math.max(r[0], Math.min(r[0] + r[2] - w, c[0])), y = Math.max(r[1], Math.min(r[1] + r[3] - h, c[1]));
-  return {direction: DIRS[best.d], x: roundAway(x), y: roundAway(y), w, h, offset: roundAway(best.d < 4 ? mx - (x + w / 2) : my - (y + h / 2))};
+  return {direction: DIRS[best.d], x: origin(x), y: origin(y), w, h, offset: roundAway(best.d < 4 ? mx - (x + w / 2) : my - (y + h / 2))};
 }
 
 /** Props of `ConfirmationDialog`. */
@@ -142,13 +155,40 @@ type Dir = 'up' | 'down' | 'left' | 'right' | 'none';
 const anchorOf = (d: Dir, o: number, w: number, h: number): [number, number] =>
   d === 'up' ? [.5 + o / w, 0] : d === 'down' ? [.5 + o / w, 1] : d === 'left' ? [0, .5 + o / h] : d === 'right' ? [1, .5 + o / h] : [.5, .5];
 
+function DismissingShadow({w, h, outer, inner}: {w: number; h: number; outer: string; inner: string}) {
+  const id = useId();
+  return <GlassLayer style={{position: 'absolute', inset: 0, pointerEvents: 'none'}}>
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{position: 'absolute', left: 0, top: 0}}>
+      <defs>
+        <clipPath id={`${id}c`}><path d={`${outer} ${inner}`} clipRule="evenodd" /></clipPath>
+        <filter id={`${id}f`} filterUnits="userSpaceOnUse" x={-80} y={-80} width={w + 160} height={h + 160} colorInterpolationFilters="sRGB"><feGaussianBlur stdDeviation="24" /></filter>
+      </defs>
+      <g clipPath={`url(#${id}c)`}><path d={inner} transform="translate(0 8)" fillOpacity=".1" filter={`url(#${id}f)`} /></g>
+    </svg>
+  </GlassLayer>;
+}
+
+function ImageShadow({body, at, screen: [sw, sh], about, q}: {body: {x: number; y: number; w: number; h: number}; at: {x: number; y: number; w: number; h: number};
+  screen: [number, number]; about: [number, number]; q: number}) {
+  const s = Math.max(FROM_S, FROM_S + (1 - FROM_S) * q), A = [about[0] * at.w, about[1] * at.h], local = (v: number, a: number, o: number) => a + (v - o - a) / s;
+  const S = {x: body.x - 150, y: body.y - 150, w: body.w + 300, h: body.h + 300};
+  const x0 = Math.max(S.x, local(0, A[0], at.x)), y0 = Math.max(S.y, local(0, A[1], at.y)), x1 = Math.min(S.x + S.w, local(sw, A[0], at.x)), y1 = Math.min(S.y + S.h, local(sh, A[1], at.y));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return <Vibrant tone="popover-shadow" style={{position: 'absolute', left: x0, top: y0, width: x1 - x0, height: y1 - y0, overflow: 'hidden', color: 'transparent', pointerEvents: 'none'}}>
+    <span style={{position: 'absolute', left: S.x - x0, top: S.y - y0, width: S.w, height: S.h, boxSizing: 'border-box', borderStyle: 'solid', borderWidth: 184,
+      borderImage: `url(${popoverShadowURL()}) 552 fill / 184px stretch`}} />
+  </Vibrant>;
+}
+
 /** A list of actions in a glass popover, presented from an element. */
-export function ConfirmationDialog({open, onOpenChange, title, titleVisible = false, message, actions, anchor, safeArea: safeAreaGiven}: ConfirmationDialogProps) {
+export function ConfirmationDialog({open, onOpenChange, title, titleVisible = false, message, actions: given, anchor, safeArea: safeAreaGiven}: ConfirmationDialogProps) {
+  const actions: AlertAction[] = given.length ? given : [{label: 'OK'}];
   const safeArea = useSafeArea(safeAreaGiven), W = WIDTH[useGlassIdiom()];
   const page = useGlassPage(), scheme = useGlassScheme(), dpr = useGlassDpr(), ink = ALERT_INK[scheme];
+  const platformNow = useGlassPlatform(), imageShadow = !platformNow.noPopoverShadow, fillTone = !!platformNow.palette.vibrancy['alert-fill'];
   const [shown, setShown] = useState(false), [, poke] = useState(0), [q, setQ] = useState(0);
   const box = useRef<HTMLDivElement | null>(null);
-  const st = useRef({at: 0, closing: false, off: () => {}, chosen: null as AlertAction | null, geo: null as null | {w: number; h: number; open: [number, number]; close: [number, number]}}).current;
+  const st = useRef({at: 0, closing: false, off: () => {}, chosen: null as AlertAction | null, geo: null as null | {w: number; h: number; startH: number; open: [number, number]; close: [number, number]}}).current;
   useEffect(() => { poke((n) => n + 1); }, []);
   useRootResize(shown, () => poke((n) => n + 1));
   useEffect(() => () => st.off(), [st]);
@@ -156,12 +196,14 @@ export function ConfirmationDialog({open, onOpenChange, title, titleVisible = fa
   const run = () => {
     st.off();
     st.off = addTicker((now) => {
-      const t = (now - st.at) / 1000, spec = st.closing ? DISMISS : PRESENT, p = springQ(spec, t), v = st.closing ? 1 - p : p, done = t > spec.d + .1;
+      const t = (now - st.at) / 1000, spec = st.closing ? DISMISS : PRESENT, p = springQ(spec, t), v = st.closing ? 1 - p : p;
+      const done = st.closing ? t >= spec.d : t > spec.d + .1;
       const g = st.geo;
       if (g) {
-        const s = FROM_S + (1 - FROM_S) * v, [ax, ay] = st.closing ? g.close : g.open, h = FROM_H + (g.h - FROM_H) * v;
-        const A = [ax * g.w, ay * g.h], C = [g.w / 2, ay * (g.h - h) + h / 2];
-        present(box.current, done ? {} : {opacity: Math.max(0, Math.min(1, v)), scale: [s, s], x: (A[0] - C[0]) * (1 - s), y: (A[1] - C[1]) * (1 - s)});
+        const s = FROM_S + (1 - FROM_S) * v, [ax, ay] = st.closing ? g.close : g.open;
+        const A = [ax * g.w, ay * g.h], C = [g.w / 2, g.h / 2];
+        if (!done) present(box.current, {each: Math.max(0, Math.min(1, v)), scale: [s, s], x: (A[0] - C[0]) * (1 - s), y: (A[1] - C[1]) * (1 - s)});
+        else if (!st.closing) unpresent(box.current);
       }
       commit(() => setQ(done ? (st.closing ? 0 : 1) : v));
       if (done && st.closing) { st.closing = false; commit(() => setShown(false)); const c = st.chosen; st.chosen = null; c?.onSelect?.(); }
@@ -171,14 +213,22 @@ export function ConfirmationDialog({open, onOpenChange, title, titleVisible = fa
   useLayoutEffect(() => {
     if (open && (!shown || st.closing)) {
       if (!shown) setShown(true);
+      st.chosen = null;
       st.closing = false; st.at = frameNow(); run();
     } else if (!open && shown && !st.closing) {
       st.closing = true; st.at = frameNow(); run();
     }
   });
-  const choose = (i: number) => { const a = actions[i]; if (!a || a.disabled) return; st.chosen = a; onOpenChange?.(false); };
-  const cancel = () => { actions.find((a) => a.role === 'cancel')?.onSelect?.(); onOpenChange?.(false); };
-  const {pressed, handlers} = useActionPress(box, actions, choose);
+  const choose = (i: number) => { const a = actions[i]; if (!open || st.closing || !a || a.disabled) return; st.chosen = a; onOpenChange?.(false); };
+  const cancel = () => {
+    if (!open || st.closing) return;
+    st.chosen = null;
+    let last: AlertAction | undefined;
+    for (const a of actions) if (a.role === 'cancel') last = a;
+    last?.onSelect?.();
+    onOpenChange?.(false);
+  };
+  const {pressed, handlers} = useActionPress(box, actions, choose, open);
 
   const root = page(), source = typeof anchor === 'function' ? anchor() : anchor instanceof HTMLElement ? anchor : anchor?.current ?? null;
   return (
@@ -192,58 +242,60 @@ export function ConfirmationDialog({open, onOpenChange, title, titleVisible = fa
     const shownTitle = titleVisible && title ? title : undefined, lone = !shownTitle !== !message ? (shownTitle ?? message)! : null, two = !!(shownTitle && message);
     const lines = two ? lineCount(message!, font, W - 2 * PAD) : 0, msgH = lines === 1 ? 18 : lines * 19;
     const loneLines = lone !== null ? lineCount(lone, font, W - 2 * PAD, 17, 22) : 1, loneExtra = (loneLines - 1) * 22;
-    const headerFull = lone !== null ? 44.33 + loneExtra : two ? 50 + msgH + 4.33 : 0, headerMin = lone !== null ? headerFull - 17.33 : two ? headerFull - 17.33 - 7.33 : 0;
     const rows = actions.map((a, i) => ({a, i})).filter((x) => x.a.role !== 'cancel');
-    const A = 2 * INSET + rows.length * ROW + Math.max(0, rows.length - 1) * GAP, aMin = ROW * Math.min(rows.length, 1.5);
+    const headerOnly = !rows.length && (two || lone !== null);
+    const extra = headerOnly ? (two ? 18 : 20) : 0;
+    const fine = dpr === 2 ? platformNow.confirmationHeader2x : undefined;
+    const headerFull = (lone !== null ? (fine?.singleHeight ?? 44.33) + loneExtra
+      : two ? (fine?.messageTop ?? 50) + msgH + (fine?.bottom ?? 4.33) : 0) + extra;
+    const headerMin = lone !== null ? headerFull - 17.33 : two ? headerFull - 17.33 - 7.33 : 0;
+    const A = headerOnly ? 0 : 2 * INSET + rows.length * ROW + Math.max(0, rows.length - 1) * GAP, aMin = ROW * Math.min(rows.length, 1.5);
     const [top0, right, bottom, left0] = safeArea, sw = root.offsetWidth || 402, sh = root.offsetHeight || 874, safe: [number, number, number, number] = [left0, top0, sw - left0 - right, sh - top0 - bottom];
-    const srcBox = layoutBox(source, root), at = placePopover(srcBox, [W, headerFull + A], safe), prov = placePopover(srcBox, [320, 480], safe);
+    const srcBox = layoutBox(source, root), placing = {scale: platformNow.popoverPixelOrigin ? devicePixelRatio : 1, margins: marginsOf(platformNow, safeArea)};
+    const at = placePopover(srcBox, [W, headerFull + A], safe, 15, placing), prov = placePopover(srcBox, [320, 480], safe, 15, placing);
     const dir = at.direction, vertical = dir === 'up' || dir === 'down', AR = POPOVER.arrow, B = at.h - (vertical ? AR : 0);
-    let headerView = headerFull, headerContent = headerFull, titleTop = 22, gap = 7.67;
+    let headerView = headerFull, headerContent = headerFull, titleTop = fine?.titleTop ?? 22;
+    let gap = fine ? fine.messageTop - fine.titleTop - 20.33 : 7.67;
     if (headerFull + A > B) {
       const room = B - A - headerMin;
       if (room >= 0) { const t = Math.min(17.33, room); titleTop = 4.67 + t; gap = .33 + Math.min(7.33, room - t); headerContent = headerView = headerMin + room; }
       else { titleTop = 4.67; gap = .33; headerContent = headerMin; headerView = Math.max(0, Math.min(B - aMin, headerMin, Math.max(.6 * B, B - A))); }
     }
     const actionsView = B - headerView;
-    st.geo = {w: at.w, h: at.h, open: anchorOf(prov.direction, prov.offset, at.w, at.h), close: anchorOf(dir, at.offset, at.w, at.h)};
-    const h = FROM_H + (at.h - FROM_H) * q, p = at.h === FROM_H ? 1 : (h - FROM_H) / (at.h - FROM_H);
+    const startH = platformNow.popoverFullHeight ? at.h : FROM_H;
+    st.geo = {w: at.w, h: at.h, startH, open: anchorOf(prov.direction, prov.offset, at.w, at.h), close: anchorOf(dir, at.offset, at.w, at.h)};
+    const h = startH + (at.h - startH) * q, p = at.h === startH ? 1 : (h - startH) / (at.h - startH);
     const body0 = FROM_H - (vertical ? AR : 0), lerp = (a: number, b: number) => a + (b - a) * p;
     const hv = lerp(Math.max(0, body0 - aMin), headerView), av = lerp(Math.min(aMin, body0), actionsView), tTop = lerp(4.67, titleTop), mTop = tTop + 20.33 + lerp(.33, gap);
     const ay = (st.closing ? st.geo.close : st.geo.open)[1], oy = ay * (at.h - h);
-    const shape = popoverPath(at.w, h, dir, at.offset);
+    const stretched = st.closing && !platformNow.popoverFullHeight;
+    const shape = stretched ? dismissingPath(at.w, h, at.h, startH, dir, at.offset) : popoverPath(at.w, h, dir, at.offset);
     const body = {x: dir === 'left' ? AR : 0, y: dir === 'up' ? AR : 0, h: h - (vertical ? AR : 0)};
     const bw = W - 2 * INSET, scrolls = (q === 1 && !st.closing);
-    const shadow = popoverShadowURL();
+    const loneText = <AlertText tone="label" color={ink.title}>{lone}</AlertText>;
     return (
       <div data-lg-popover-root="" style={{position: 'absolute', inset: 0}}>
         { }
-        <GlassLayer onPointerDown={(e) => { if (e.button === 0 && !st.closing) cancel(); }} style={{position: 'absolute', inset: 0}} />
+        <PopoverBackdrop disabled={!open} onDismiss={cancel} />
         <Dialog.Popup ref={box} aria-label={shownTitle ? undefined : title ?? message ?? 'Confirm'} data-lg-group="" data-lg-popup="" {...handlers} initialFocus={box}
           style={{position: 'absolute', left: at.x, top: at.y, width: at.w, height: at.h, touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none'}}>
-          {
-}
-          {(() => {
-            const S = {x: body.x - 150, y: oy + body.y - 150, w: W + 300, h: body.h + 300}, x0 = Math.max(S.x, -at.x), y0 = Math.max(S.y, -at.y);
-            const x1 = Math.min(S.x + S.w, sw - at.x), y1 = Math.min(S.y + S.h, sh - at.y);
-            if (x1 <= x0 || y1 <= y0) return null;
-            return <Vibrant tone="popover-shadow" style={{position: 'absolute', left: x0, top: y0, width: x1 - x0, height: y1 - y0, overflow: 'hidden', color: 'transparent', pointerEvents: 'none'}}>
-              <span style={{position: 'absolute', left: S.x - x0, top: S.y - y0, width: S.w, height: S.h, boxSizing: 'border-box', borderStyle: 'solid', borderWidth: 184,
-                borderImage: `url(${shadow}) 552 fill / 184px stretch`}} />
-            </Vibrant>;
-          })()}
-          <Glass shape={shape} style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h}}>
+          {imageShadow && <ImageShadow body={{x: body.x, y: oy + body.y, w: W, h: body.h}} at={at} screen={[sw, sh]} about={st.closing ? st.geo.close : st.geo.open} q={q} />}
+          {stretched && h > startH + .5 && <div style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h, pointerEvents: 'none'}}>
+            <DismissingShadow w={at.w} h={h} outer={popoverPath(at.w, h, dir, at.offset)} inner={shape} /></div>}
+          { }
+          <Glass shape={shape} data-lg-masked={imageShadow ? '' : undefined} style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h}}>
             <div style={{position: 'absolute', left: body.x, top: body.y, width: W, height: Math.max(0, body.h), overflow: 'hidden'}}>
               { }
               <div style={{position: 'absolute', left: 0, top: 0, width: W, height: Math.max(0, hv), overflowX: 'hidden', overflowY: scrolls && headerContent > headerView + .5 ? 'auto' : 'hidden'}}>
                 <div style={{position: 'relative', height: headerContent}}>
                   {lone !== null && <div style={{position: 'absolute', left: PAD, top: tTop, width: W - 2 * PAD, display: 'flex', justifyContent: 'center'}}>
-                    {shownTitle ? <Dialog.Title render={<span />} style={{fontSize: 17, lineHeight: loneLines > 1 ? '22px' : '20.333px', textAlign: 'center', color: ink.title}}>{lone}</Dialog.Title>
-                      : <Dialog.Description render={<span />} style={{fontSize: 17, lineHeight: loneLines > 1 ? '22px' : '20.333px', textAlign: 'center', color: ink.title}}>{lone}</Dialog.Description>}
+                    {shownTitle ? <Dialog.Title render={<span />} style={{fontSize: 17, lineHeight: loneLines > 1 ? '22px' : '20.333px', textAlign: 'center'}}>{loneText}</Dialog.Title>
+                      : <Dialog.Description render={<span />} style={{fontSize: 17, lineHeight: loneLines > 1 ? '22px' : '20.333px', textAlign: 'center'}}>{loneText}</Dialog.Description>}
                   </div>}
                   {two && <div style={{position: 'absolute', left: PAD, top: tTop, width: W - 2 * PAD}}>
-                    <Dialog.Title render={<span />} style={{fontSize: 17, lineHeight: '20.333px', fontWeight: 600, color: ink.title}}>{shownTitle}</Dialog.Title>
+                    <Dialog.Title render={<span />} style={{fontSize: 17, lineHeight: '20.333px', fontWeight: 600}}><AlertText tone="label" color={ink.title}>{shownTitle}</AlertText></Dialog.Title>
                   </div>}
-                  {two && <Dialog.Description render={<div />} style={{position: 'absolute', left: PAD, top: mTop, width: W - 2 * PAD, fontSize: 15, lineHeight: lines === 1 ? '18px' : '19px', color: ink.message}}>{message}</Dialog.Description>}
+                  {two && <Dialog.Description render={<div />} style={{position: 'absolute', left: PAD, top: mTop, width: W - 2 * PAD, fontSize: 15, lineHeight: lines === 1 ? '18px' : '19px', color: ink.message}}><AlertText tone="secondary-label" color={ink.message}>{message}</AlertText></Dialog.Description>}
                 </div>
               </div>
               { }
@@ -253,9 +305,12 @@ export function ConfirmationDialog({open, onOpenChange, title, titleVisible = fa
                     <div key={i} data-lg-alert-action={i} data-lg-ring="" role="button" aria-disabled={a.disabled || undefined} tabIndex={a.disabled ? -1 : 0}
                       onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); choose(i); } }}
                       style={{position: 'absolute', left: INSET, top: INSET + k * (ROW + GAP), width: bw, height: ROW, '--lg-corner': '8.5px'} as React.CSSProperties}>
-                      <div style={{position: 'absolute', inset: 0, opacity: pressed === i ? .4 : 1, transition: 'opacity .1s ease-in-out', background: ink.fill, ...capsuleFill(bw, dpr)}} />
+                      <PressFill pressed={pressed === i}>
+                        {fillTone ? <Vibrant tone="alert-fill" style={{position: 'absolute', inset: 0, background: 'currentColor', ...capsuleFill(bw, dpr)}} />
+                          : <div style={{position: 'absolute', inset: 0, background: ink.fill, ...capsuleFill(bw, dpr)}} />}
+                      </PressFill>
                       <div style={{position: 'absolute', left: 8, right: 8, top: 14, height: 20.333, display: 'flex', justifyContent: 'center'}}>
-                        <span style={{fontSize: 17, lineHeight: '20.333px', fontWeight: 500, whiteSpace: 'nowrap', color: a.disabled ? ink.off : a.role === 'destructive' ? ink.red : ink.label}}>{a.label}</span>
+                        <span style={{fontSize: 17, lineHeight: '20.333px', fontWeight: 500, whiteSpace: 'nowrap'}}><ActionText action={a} ink={ink} /></span>
                       </div>
                     </div>
                   ))}
@@ -310,13 +365,13 @@ const MIN_BODY = 68;
 /** Any content in a glass popover with an arrow, presented from an element. At compact width it becomes a large `<Sheet>` unless
  *  `compactAdaptation="popover"`. */
 export function Popover({open, onOpenChange, anchor, attachmentAnchor = 'bounds', arrowEdge, compactAdaptation = 'automatic', width, height, safeArea: safeAreaGiven, 'aria-label': ariaLabel = 'Popover', style, children}: PopoverProps) {
-  const safeArea = useSafeArea(safeAreaGiven), idiom = useGlassIdiom(), sizeClass = useGlassSizeClass();
+  const safeArea = useSafeArea(safeAreaGiven), idiom = useGlassIdiom(), sizeClass = useGlassSizeClass(), platformNow = useGlassPlatform(), imageShadow = !platformNow.noPopoverShadow;
   const adaptsToSheet = compactAdaptation === 'sheet' || (compactAdaptation === 'automatic' && sizeClass === 'compact');
   const page = useGlassPage();
   const [shown, setShown] = useState(false), [, poke] = useState(0), [q, setQ] = useState(0);
   const [measured, setMeasured] = useState<[number, number] | null>(null);
   const box = useRef<HTMLDivElement | null>(null), [probeEl, setProbeEl] = useState<HTMLDivElement | null>(null);
-  const st = useRef({at: 0, closing: false, off: () => {}, geo: null as null | {w: number; h: number; startH: number; open: [number, number]; close: [number, number]}}).current;
+  const st = useRef({at: 0, closing: false, off: () => {}, geo: null as null | {w: number; h: number; arrowless: boolean; open: [number, number]; close: [number, number]}}).current;
 
   useEffect(() => { poke((n) => n + 1); }, []);
   useRootResize(shown && !adaptsToSheet, () => poke((n) => n + 1));
@@ -337,12 +392,14 @@ export function Popover({open, onOpenChange, anchor, attachmentAnchor = 'bounds'
   const run = () => {
     st.off();
     st.off = addTicker((now) => {
-      const t = (now - st.at) / 1000, spec = st.closing ? DISMISS : PRESENT, p = springQ(spec, t), v = st.closing ? 1 - p : p, done = t > spec.d + .1;
       const g = st.geo;
+      const t = (now - st.at) / 1000, spec = st.closing ? DISMISS : PRESENT, p = springQ(spec, t), v = st.closing ? 1 - p : p;
+      const done = st.closing ? t >= spec.d : g?.arrowless || t > spec.d + .1;
       if (g) {
-        const s = FROM_S + (1 - FROM_S) * v, [ax, ay] = st.closing ? g.close : g.open, h = g.startH + (g.h - g.startH) * v;
-        const A = [ax * g.w, ay * g.h], C = [g.w / 2, ay * (g.h - h) + h / 2];
-        present(box.current, done ? {} : {opacity: Math.max(0, Math.min(1, v)), scale: [s, s], x: (A[0] - C[0]) * (1 - s), y: (A[1] - C[1]) * (1 - s)});
+        const s = FROM_S + (1 - FROM_S) * v, [ax, ay] = st.closing ? g.close : g.open;
+        const A = [ax * g.w, ay * g.h], C = [g.w / 2, g.h / 2];
+        if (!done) present(box.current, {each: Math.max(0, Math.min(1, v)), scale: [s, s], x: (A[0] - C[0]) * (1 - s), y: (A[1] - C[1]) * (1 - s)});
+        else if (!st.closing) unpresent(box.current);
       }
       commit(() => setQ(done ? (st.closing ? 0 : 1) : v));
       if (done && st.closing) { st.closing = false; commit(() => setShown(false)); }
@@ -373,7 +430,7 @@ export function Popover({open, onOpenChange, anchor, attachmentAnchor = 'bounds'
   }
 
   const root = page(), source = typeof anchor === 'function' ? anchor() : anchor instanceof HTMLElement ? anchor : anchor?.current ?? null;
-  const dismiss = () => onOpenChange?.(false);
+  const dismiss = () => { if (open && !st.closing) onOpenChange?.(false); };
 
   return (
     <Dialog.Root open={shown && !!root && !!source} modal="trap-focus" disablePointerDismissal onOpenChange={(o, d) => { if (!o && d.reason === 'escape-key') dismiss(); }}>
@@ -389,39 +446,35 @@ export function Popover({open, onOpenChange, anchor, attachmentAnchor = 'bounds'
     const srcBox = attachmentAnchor === 'bounds' ? raw : {x: raw.x + attachmentAnchor[0] * raw.w, y: raw.y + attachmentAnchor[1] * raw.h, w: 0, h: 0};
     const prefW = Math.max(MIN_BODY, width ?? measured?.[0] ?? 260), prefH = Math.max(MIN_BODY, height ?? measured?.[1] ?? 180);
     const permitted = arrowEdge ? EDGE_BIT[arrowEdge] : 15;
-    const margins = idiom === 'pad' ? PAD_MARGINS : PHONE_MARGINS;
-    const opts = {canOverlap: false, margins};
+    const margins = marginsOf(platformNow, safeArea) ?? (idiom === 'pad' ? PAD_MARGINS : PHONE_MARGINS);
+    const opts = {canOverlap: false, margins, scale: platformNow.popoverPixelOrigin ? devicePixelRatio : 1};
     const at = placePopover(srcBox, [prefW, prefH], safe, permitted, opts);
     const provSize: [number, number] = sw < 1024 ? [320, 480] : [375, 667];
     const prov = arrowEdge ? at : placePopover(srcBox, provSize, safe, permitted, opts);
     const dir = at.direction, vertical = dir === 'up' || dir === 'down', horiz = dir === 'left' || dir === 'right', AR = POPOVER.arrow;
     const bodyW = at.w - (horiz ? AR : 0), bodyFullH = at.h - (vertical ? AR : 0);
-    const startH = Math.min(FROM_H, at.h);
-    st.geo = {w: at.w, h: at.h, startH, open: anchorOf(prov.direction, prov.offset, at.w, at.h), close: anchorOf(dir, at.offset, at.w, at.h)};
+    const startH = platformNow.popoverFullHeight || dir === 'none' ? at.h : FROM_H;
+    st.geo = {w: at.w, h: at.h, arrowless: dir === 'none', open: anchorOf(prov.direction, prov.offset, at.w, at.h), close: anchorOf(dir, at.offset, at.w, at.h)};
     const h = startH + (at.h - startH) * q;
     const ay = (st.closing ? st.geo.close : st.geo.open)[1], oy = ay * (at.h - h);
-    const shape = popoverPath(at.w, h, dir, at.offset);
+    const stretched = st.closing && !platformNow.popoverFullHeight && dir !== 'none';
+    const shape = stretched ? dismissingPath(at.w, h, at.h, startH, dir, at.offset) : popoverPath(at.w, h, dir, at.offset);
+    const contentH = stretched ? startH - (vertical ? AR : 0) : bodyFullH;
     const body = {x: dir === 'left' ? AR : 0, y: dir === 'up' ? AR : 0, h: h - (vertical ? AR : 0)};
-    const shadow = popoverShadowURL();
     const ready = (width != null && height != null) || measured !== null;
     return (
       <div data-lg-popover-root="" style={{position: 'absolute', inset: 0}}>
         { }
-        <GlassLayer onPointerDown={(e) => { if (e.button === 0 && !st.closing) dismiss(); }} style={{position: 'absolute', inset: 0}} />
+        <PopoverBackdrop disabled={!open} onDismiss={dismiss} />
         <Dialog.Popup ref={box} aria-label={ariaLabel} data-lg-group="" data-lg-popup="" data-lg-popover-dir={dir} initialFocus={box}
           style={{position: 'absolute', left: at.x, top: at.y, width: at.w, height: at.h, opacity: ready ? undefined : 0}}>
-          {(() => {
-            const S = {x: body.x - 150, y: oy + body.y - 150, w: bodyW + 300, h: body.h + 300}, x0 = Math.max(S.x, -at.x), y0 = Math.max(S.y, -at.y);
-            const x1 = Math.min(S.x + S.w, sw - at.x), y1 = Math.min(S.y + S.h, sh - at.y);
-            if (x1 <= x0 || y1 <= y0) return null;
-            return <Vibrant tone="popover-shadow" style={{position: 'absolute', left: x0, top: y0, width: x1 - x0, height: y1 - y0, overflow: 'hidden', color: 'transparent', pointerEvents: 'none'}}>
-              <span style={{position: 'absolute', left: S.x - x0, top: S.y - y0, width: S.w, height: S.h, boxSizing: 'border-box', borderStyle: 'solid', borderWidth: 184,
-                borderImage: `url(${shadow}) 552 fill / 184px stretch`}} />
-            </Vibrant>;
-          })()}
-          <Glass shape={shape} style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h}}>
+          {imageShadow && <ImageShadow body={{x: body.x, y: oy + body.y, w: bodyW, h: body.h}} at={at} screen={[sw, sh]} about={st.closing ? st.geo.close : st.geo.open} q={q} />}
+          {stretched && h > startH + .5 && <div style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h, pointerEvents: 'none'}}>
+            <DismissingShadow w={at.w} h={h} outer={popoverPath(at.w, h, dir, at.offset)} inner={shape} /></div>}
+          { }
+          <Glass shape={shape} data-lg-masked={imageShadow ? '' : undefined} style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h}}>
             <div data-lg-popover-body="" style={{position: 'absolute', left: body.x, top: body.y, width: bodyW, height: Math.max(0, body.h), overflow: 'hidden'}}>
-              <div style={{position: 'absolute', left: 0, top: 0, width: bodyW, height: bodyFullH, display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box', ...style}}>
+              <div style={{position: 'absolute', left: 0, top: 0, width: bodyW, height: contentH, display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box', ...style}}>
                 { }
                 {width != null && height != null ? children
                   : <div ref={setProbeEl} style={{flex: 'none', width: width ?? 'max-content', height: height ?? 'max-content'}}>{children}</div>}
@@ -432,4 +485,39 @@ export function Popover({open, onOpenChange, anchor, attachmentAnchor = 'bounds'
       </div>
     );
   }
+}
+
+function PopoverBackdrop({disabled, onDismiss}: {disabled: boolean; onDismiss: () => void}) {
+  const backdrop = useRef<HTMLDivElement>(null);
+  const held = useRef<{id: number; x: number; y: number; at: number; limit: number} | null>(null);
+  useLayoutEffect(() => { if (disabled) held.current = null; }, [disabled]);
+  useLayoutEffect(() => {
+    const el = backdrop.current!;
+    const consume = (e: TouchEvent) => { if (e.cancelable) e.preventDefault(); };
+    el.addEventListener('touchstart', consume, {passive: false});
+    return () => el.removeEventListener('touchstart', consume);
+  }, []);
+  const update = (e: React.PointerEvent, up: boolean) => {
+    const p = held.current;
+    if (!p || p.id !== e.pointerId) return;
+    const drag = Math.hypot(e.clientX - p.x, e.clientY - p.y) > p.limit;
+    if (!drag && !up) return;
+    held.current = null;
+    if (drag || frameNow() - p.at <= 1500) onDismiss();
+  };
+  const cancel = (e: React.PointerEvent) => {
+    if (held.current?.id === e.pointerId) held.current = null;
+  };
+  return <GlassLayer ref={backdrop} style={{position: 'absolute', inset: 0, touchAction: 'none'}}
+    onPointerDown={e => {
+      if (disabled || e.button !== 0) return;
+      if (e.pointerType !== 'touch') { onDismiss(); return; }
+      if (!e.isPrimary) return;
+      const layer = e.currentTarget;
+      layer.setPointerCapture(e.pointerId);
+      const scale = layer.offsetWidth ? layer.getBoundingClientRect().width / layer.offsetWidth : 1;
+      held.current = {id: e.pointerId, x: e.clientX, y: e.clientY, at: frameNow(), limit: 10 * scale};
+    }}
+    onPointerMove={e => update(e, false)} onPointerUp={e => update(e, true)}
+    onPointerCancel={cancel} onLostPointerCapture={cancel} />;
 }

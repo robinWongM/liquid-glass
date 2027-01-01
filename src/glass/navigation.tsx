@@ -1,12 +1,13 @@
 import {Children, cloneElement, createContext, Fragment, isValidElement, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactElement, type ReactNode, type Ref} from 'react';
-import {GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassIdiom, useGlassMotion, useGlassScheme, useGlassSizeClass} from './react';
+import {GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassPlatform, useGlassIdiom, useGlassMotion, useGlassScheme, useGlassSizeClass} from './react';
 import {layoutBox} from './renderer';
-import {addTicker, commit, frameNow, present} from './frame';
+import {addTicker, commit, eventTime, frameNow, present} from './frame';
+import {fastPan, panVelocity, type PanVelocity} from './scrollPhysics';
 import {ScrollView, type ScrollEdgeEffect} from './scrollView';
 import {TopBar, TopEdgeMarked, Toolbar, ToolbarGroup, ToolbarItem, ToolbarSpacer, useBarFrame} from './toolbar';
-import {DRAWER, DRAWER_IDIOM, DrawerSearchField, InlineSearchField, SearchBar, SearchField, type DrawerHost, type SearchBarProps} from './search';
+import {DRAWER, DRAWER_IDIOM, drawerIdiom, drawerMetrics, springStep, DrawerSearchField, InlineSearchField, SearchBar, SearchField, TabSearchContext, type DrawerHost, type SearchBarProps} from './search';
 import {hostsOf, Pulse, TOOLBAR_MORPH} from './morph';
-import {TabBarVisibility} from './tabView';
+import {TabBarVisibility, TabReselect} from './tabView';
 
 interface NavItem { title?: string; leading?: ReactNode; trailing?: ReactNode; toolbar?: ReactNode; pocket: string; titles?: Titles; tabBar?: 'visible' | 'hidden'; drawer?: Drawer; inline?: SearchBarProps }
 type Drawer = {props: SearchBarProps; host: DrawerHost};
@@ -40,12 +41,12 @@ const underdamped = (response: number, damping: number, t: number) => {
 
 type Transition = {op: 'push' | 'pop'; under: number; top: number; popped: ReactNode[]; poppedKeys: string[]; keys: {top: string; under: string}; t0: number | null; swipe?: Swipe};
 
-const PAGE_SPRING = {response: PAGE.response, damping: 1}, BARS_SPRING = {response: BARS.response, damping: 1}, GHOST = {response: .35, damping: 1, opacity: .9};
+const PAGE_SPRING = {response: PAGE.response, damping: 1}, BARS_SPRING = {response: BARS.response, damping: 1}, PLATTER_SPRING = {response: TOOLBAR.response, damping: TOOLBAR.damping}, GHOST = {response: .35, damping: 1, opacity: .9};
 const pageSettled = (s: Spring, now: number, span: number) => {
   const {value, velocity} = s.sample(now), w = 2 * Math.PI / PAGE.response;
   return ((s.target - value) / span) ** 2 + (2 * velocity / (w * span)) ** 2 <= 1e-6;
 };
-type Motion = {cards: Map<string, Spring>; dim: Spring | null; bars: Map<string, {o: Spring; mode: 'materialize' | 'dematerialize'; at: number}>; titles: Map<string, Spring>;
+type Motion = {cards: Map<string, Spring>; dim: Spring | null; bars: Map<string, {o: Spring; mode: 'materialize' | 'dematerialize'; at: number}>;
   shared: {out: string; inc: string; m: number; x: number; tb: number} | null};
 type Ghost = {key: string; index: number; node: ReactNode; top: boolean};
 
@@ -64,7 +65,7 @@ function inPanX(target: EventTarget | null, root: Element) {
   return false;
 }
 
-const SWIPE = {hysteresis: 30, rubber: {extent: .5, coefficient: .55}, track: {response: .08, damping: .85}, release: {response: .3, damping: .85},
+const SWIPE = {initialHysteresis: 15, hysteresis: 30, rubber: {extent: .5, coefficient: .55}, track: {response: .08, damping: .85}, release: {response: .3, damping: .85},
   duration: .35, threshold: 187.5, flickBoost: 4.25, flickThreshold: 1.5};
 type Swipe = {u: number; released: {target: 0 | 1; velocity: number} | null};
 function rubberBand(u: number) {
@@ -72,31 +73,39 @@ function rubberBand(u: number) {
   return u < 0 ? -E * (1 - 1 / (1 + k * -u / E)) : u > 1 ? 1 + E * (1 - 1 / (1 + k * (u - 1) / E)) : u;
 }
 function swipeStats() {
+  let W = 0, changed = false, d = 0, v = 0;
   let n = 0, prevT = 0, skipT = 0, prevD = 0, prevV = 0, prevA = 0, avgV = 0, avgA = 0, flick = true;
   const vs = [0, 0, 0], as = [0, 0, 0];
+  const sample = (t: number) => {
+    if (!n) { prevT = skipT = t; prevD = d; vs[0] = avgV = prevV = v; n = 1; return; }
+    const sinceSkip = t - skipT; skipT = t;
+    if (sinceSkip < .01 && (sinceSkip <= .001 || prevD === d)) return;
+    const dt = t - prevT, i = n % 3;
+    avgV = n <= 2 ? (v + avgV * n) / (n + 1) : (v + (3 * avgV - vs[i])) / 3; vs[i] = v;
+    if (flick && Math.abs(avgV) < SWIPE.flickThreshold) flick = false;
+    let a = dt > 0 ? (v - prevV) / dt : prevA;
+    if (Math.abs(a - prevA) > 5) a = prevA + (a > prevA ? 5 : -5);
+    avgA = n <= 2 ? (a + avgA * n) / (n + 1) : (a + (3 * avgA - as[i])) / 3; as[i] = a;
+    prevA = a; prevV = v; prevD = d; prevT = t; n++;
+  };
   return {
-    sample(t: number, d: number, v: number, first: boolean) {
-      if (first) { prevT = skipT = t; prevD = d; prevV = v; prevA = 0; avgV = v; avgA = 0; vs[0] = v; as[0] = 0; n = 1; flick = true; return; }
-      const sinceSkip = t - skipT; skipT = t;
-      if (sinceSkip < .01 && (sinceSkip <= .001 || prevD === d)) return;
-      const dt = t - prevT, i = n % 3;
-      avgV = n <= 2 ? (v + avgV * n) / (n + 1) : (v + 3 * avgV - vs[i]) / 3; vs[i] = v;
-      if (flick && Math.abs(avgV) < SWIPE.flickThreshold) flick = false;
-      let a = dt > 0 ? (v - prevV) / dt : prevA;
-      if (Math.abs(a - prevA) > 5) a = prevA + (a > prevA ? 5 : -5);
-      avgA = n <= 2 ? (a + avgA * n) / (n + 1) : (a + 3 * avgA - as[i]) / 3; as[i] = a;
-      prevA = a; prevV = v; prevD = d; prevT = t; n++;
+    move(t: number, tx: number, vx: number, width: number) {
+      if (!n) W = width; else changed = true;
+      d = Math.max(0, tx) / W; v = vx / W;
+      sample(t);
     },
-    decide(p: number, vx: number, W: number) {
-      let pop: boolean, v: number;
-      if (n >= 3) { pop = p + avgV * SWIPE.duration + .5 * avgA * SWIPE.duration ** 2 > Math.min(SWIPE.threshold / W, .5); v = prevV; }
-      else { pop = avgV > 0; v = vx; }
-      return {pop, velocity: flick ? v * SWIPE.flickBoost : v};
+    release(t: number, p: number): NonNullable<Swipe['released']> {
+      sample(t);
+      if (!changed) return {target: 0, velocity: 0};
+      const D = SWIPE.duration, predict = n >= 3;
+      const pop = predict ? Math.max(0, p) + (.5 * avgA * D * D + D * avgV) > Math.min(SWIPE.threshold / W, .5) : avgV > 0;
+      const velocity = predict ? prevV : v;
+      return {target: pop ? 1 : 0, velocity: flick ? velocity * SWIPE.flickBoost : velocity};
     },
   };
 }
 
-export const PageOpaque = createContext(true);
+export const PageOpaque = createContext<boolean | 'elevated'>(true);
 const NavCtx = createContext<{path: unknown[]; set: (path: unknown[]) => void} | null>(null);
 /** The enclosing `<NavigationStack>`'s path, with `push(value)` and `pop()`. */
 export function useNavigation<T = unknown>() {
@@ -111,6 +120,8 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
   const [own, setOwn] = useState<T[]>(defaultPath ?? []), path = given ?? own;
   const onPathChange = (p: T[]) => { if (given === undefined) setOwn(p); changed?.(p); };
   const [store] = useState(createStore), opaque = useContext(PageOpaque);
+  const navPlatform = useGlassPlatform(), backShares = useRef(false), sharedDelay = useRef(SHARED.delay), crossesWithFrame = useRef(false), platterFades = useRef(false);
+  backShares.current = !!navPlatform.navBackShares; sharedDelay.current = navPlatform.navSharedDelay ?? SHARED.delay; crossesWithFrame.current = !!navPlatform.navCrossesWithFrame; platterFades.current = !!navPlatform.navPlatterFades;
   const depth = path.length, pages = [children, ...path.map(destination)];
   const last = useRef({depth, pages}), [trans, setTrans] = useState<Transition | null>(null), swiped = useRef(false);
   const [barKey, setBarKey] = useState(0), [barSwapped, setBarSwapped] = useState(false);
@@ -133,7 +144,15 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
   const shown = t?.op === 'pop' ? [...pages, ...t.popped] : pages;
   const root = useRef<HTMLDivElement>(null), scheme = useGlassScheme(), scope = useFrameScope(), motionOf = useGlassMotion(), corner = PAGE.corner[useGlassIdiom()];
   const pop = useRef(() => {}); pop.current = () => { swiped.current = true; onPathChange(path.slice(0, -1)); };
-  const motion = useRef<Motion>({cards: new Map(), dim: null, bars: new Map(), titles: new Map(), shared: null});
+  const register = useContext(TabReselect), popToRoot = useRef<() => boolean>(() => false);
+  popToRoot.current = () => {
+    if (t) return true;
+    if (!depth) return false;
+    onPathChange([]);
+    return true;
+  };
+  useLayoutEffect(() => register?.(() => popToRoot.current()), [register]);
+  const motion = useRef<Motion>({cards: new Map(), dim: null, bars: new Map(), shared: null});
   const [ghosts, setGhosts] = useState<Ghost[]>([]), ghostsRef = useRef(ghosts); ghostsRef.current = ghosts;
   const [ghostStore] = useState(createStore), ghostFade = useRef(new Map<string, Spring>());
   const rendered = useRef(new Map<string, {node: ReactNode; index: number}>()), prevT = useRef<Transition | null>(null);
@@ -150,25 +169,28 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
   useLayoutEffect(() => {
     const el = root.current;
     if (!el || depth < 1) return;
-    let g: {id: number; x0: number; y0: number; target: EventTarget | null; swipe: Swipe | null; stats: ReturnType<typeof swipeStats>; pts: [number, number][]} | null = null;
+    let g: {id: number; x0: number; y0: number; startMs: number; previousX?: number; target: EventTarget | null;
+      swipe: Swipe | null; stats: ReturnType<typeof swipeStats>; pan: PanVelocity} | null = null;
     const local = (e: PointerEvent) => { const r = el.getBoundingClientRect(), k = r.width / el.clientWidth || 1; return [(e.clientX - r.left) / k, (e.clientY - r.top) / k]; };
     const W = () => el.clientWidth;
     let cancelling = false;
-    const velocity = () => { const pts = g!.pts, b = pts[pts.length - 1]; let a = pts[0]; for (const p of pts) if (b[0] - p[0] <= 50) { a = p; break; } return b[0] > a[0] ? (b[1] - a[1]) / (b[0] - a[0]) * 1000 : 0; };
     const onDown = (e: PointerEvent) => {
       if (g || e.button !== 0 || !e.isPrimary) return;
       if (inControl(e.target) || inPanX(e.target, el)) return;
       const [x, y] = local(e);
-      g = {id: e.pointerId, x0: x, y0: y, target: e.target, swipe: null, stats: swipeStats(), pts: [[e.timeStamp, x]]};
+      g = {id: e.pointerId, x0: x, y0: y, startMs: e.timeStamp, target: e.target, swipe: null, stats: swipeStats(), pan: panVelocity(x, e.timeStamp / 1000)};
     };
     const onMove = (e: PointerEvent) => {
       if (!g || e.pointerId !== g.id) return;
       if (e.pointerType === 'mouse' && e.buttons === 0) { onUp(e); return; }
       const [x, y] = local(e), tx = x - g.x0, ty = y - g.y0, H = SWIPE.hysteresis;
-      g.pts.push([e.timeStamp, x]); if (g.pts.length > 12) g.pts.shift();
+      const time = e.timeStamp / 1000;
+      g.pan.move(x, time);
       if (!g.swipe) {
         if (Math.abs(ty) >= Math.min(25, 10 + (H - 10) / 25 * Math.abs(tx)) || tx <= -H) { g = null; return; }
-        if (tx < H) return;
+        const feature = tx > (g.previousX === undefined ? SWIPE.initialHysteresis : H);
+        if (!feature && tx < H) { g.previousX = x; return; }
+        g.x0 = feature && !fastPan(e.timeStamp - g.startMs) ? (g.previousX ?? g.x0) : x;
         cancelling = true;
         g.target?.dispatchEvent(new PointerEvent('pointercancel', {bubbles: true, pointerId: g.id, pointerType: e.pointerType, isPrimary: true}));
         cancelling = false;
@@ -176,22 +198,15 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
         const drop = (c: MouseEvent) => { c.stopImmediatePropagation(); c.preventDefault(); };
         el.addEventListener('click', drop, {capture: true, once: true}); setTimeout(() => el.removeEventListener('click', drop, {capture: true}), 600);
         g.swipe = {u: 0, released: null};
-        g.stats.sample(e.timeStamp / 1000, 0, velocity() / W(), true);
         setTrans({op: 'pop', under: depth - 1, top: depth, popped: [], poppedKeys: [], keys: {top: keys.current[depth], under: keys.current[depth - 1]}, t0: null, swipe: g.swipe});
-        return;
-      }
-      const tr = Math.sign(tx) * Math.max(Math.abs(tx) - H, 0), u = tr / W();
-      g.swipe.u = u;
-      g.stats.sample(e.timeStamp / 1000, Math.max(0, tr) / W(), velocity() / W(), false);
+      } else g.swipe.u = tx / W();
+      g.stats.move(time, x - g.x0, g.pan.velocity(), W());
     };
     const onUp = (e: PointerEvent) => {
       if (!g || cancelling || e.pointerId !== g.id) return;
       if (e.type === 'lostpointercapture' && e.target !== el) return;
       const s = g.swipe;
-      if (s) {
-        const cancelled = e.type === 'pointercancel', d = cancelled ? {pop: false, velocity: 0} : g.stats.decide(rubberBand(s.u), velocity() / W(), W());
-        s.released = {target: d.pop ? 1 : 0, velocity: d.velocity};
-      }
+      if (s) s.released = e.type === 'pointercancel' ? {target: 0, velocity: 0} : g.stats.release(e.timeStamp / 1000, rubberBand(s.u));
       g = null;
     };
     const noDrag = (e: DragEvent) => e.preventDefault();
@@ -207,7 +222,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
     const M = motion.current, ghosted = (k: string) => ghostsRef.current.some((g) => g.key === k);
     if (!t || !root.current) {
       for (const k of [...M.cards.keys()]) if (!ghosted(k)) M.cards.delete(k);
-      M.dim = null; M.bars.clear(); M.titles.clear(); M.shared = null;
+      M.dim = null; M.bars.clear(); M.shared = null;
       return;
     }
     lingering.current?.();
@@ -242,7 +257,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       const o = bySlot(outgoing), n = bySlot(incoming), pairs: Pair[] = [];
       for (const [k, go] of o) {
         const gi = n.get(k), back = (g: HTMLElement) => g.dataset.lgNavBack !== undefined;
-        if (!gi || back(go) !== back(gi)) continue;
+        if (!gi || (!backShares.current && back(go) !== back(gi))) continue;
         const pulse = new Pulse(SHARED.pulse);
         pulse.trigger(0);
         const kept = new Map<HTMLElement, HTMLElement>(), taken = new Set<HTMLElement>();
@@ -250,7 +265,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
           const id = h.dataset.lgItemId, twin = id ? hostsOf(gi).find((t) => t.dataset.lgItemId === id && !taken.has(t)) : undefined;
           if (twin) { taken.add(twin); kept.set(h, twin); }
         }
-        pairs.push({go, gi, same: back(go), pulse, kept});
+        pairs.push({go, gi, same: back(go) && back(gi), pulse, kept});
       }
       const paired = new Set(pairs.flatMap((p) => [p.go, p.gi]));
       match = {pairs, out: platters(outgoing).filter((g) => !paired.has(g)), inc: platters(incoming).filter((g) => !paired.has(g))};
@@ -273,9 +288,9 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       gi.translation = [cx - to.cx, cy - to.cy]; gi.shape = 1; gi.scale = scale;
       for (const [g, own] of [[p.go, from], [p.gi, to]] as const) for (const hh of hostsOf(g)) hh.style.translate = `${(own.w - w) / 2 + dx(hh) * m}px 0`;
     };
-    const crossing = (s: number) => critical(BARS.response, s - SHARED.delay);
-    const sharedAt = (s: number, m0 = 0, x0 = 0): Shared => ({m: m0 + (1 - m0) * underdamped(SHARED.response, SHARED.damping, s - SHARED.delay).value, t: s, x: x0 + (1 - x0) * crossing(s)});
-    const pairsSettled = (s: number) => !match?.pairs.length || (underdamped(SHARED.response, SHARED.damping, s - SHARED.delay).envelope < 1e-3 && 1 - crossing(s) < 1e-3 && match.pairs.every((p) => p.same || p.pulse.settled));
+    const crossing = (s: number) => crossesWithFrame.current ? Math.min(1, underdamped(SHARED.response, SHARED.damping, s - sharedDelay.current).value) : critical(BARS.response, s - sharedDelay.current);
+    const sharedAt = (s: number, m0 = 0, x0 = 0): Shared => ({m: m0 + (1 - m0) * underdamped(SHARED.response, SHARED.damping, s - sharedDelay.current).value, t: s, x: x0 + (1 - x0) * crossing(s)});
+    const pairsSettled = (s: number) => !match?.pairs.length || (underdamped(SHARED.response, SHARED.damping, s - sharedDelay.current).envelope < 1e-3 && 1 - crossing(s) < 1e-3 && match.pairs.every((p) => p.same || p.pulse.settled));
     const barAt = (v: number | null) => {
       const tb = slot(), o = v === null ? 1 : Math.max(0, Math.min(1, v));
       for (const pe of tb?.querySelectorAll<HTMLElement>('[data-lg-piece]') ?? []) {
@@ -285,6 +300,11 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
           if (v === null) delete h.dataset.lgLayer; else h.dataset.lgLayer = `${o} 1 ${blur}`;
         }
       }
+    };
+    const fadeAt = (g: HTMLElement, v: number | null) => {
+      const r = v === null ? 0 : 1 - v, o = Math.max(0, Math.min(1, v ?? 1)), s = (n: number) => 1 + (Math.min(TOOLBAR.scale, 1 + TOOLBAR.cap / Math.max(n, 1e-3)) - 1) * r;
+      present(g, {scale: v === null ? undefined : [s(g.offsetWidth), s(g.offsetHeight)], glass: v === null ? undefined : o});
+      contentOf(g, v === null ? null : o);
     };
     const topEdges = (switched: boolean | null) => {
       const e = edge(outgoing);
@@ -308,42 +328,43 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
     const dimTo = t.op === 'push' ? 1 : 0, saved = M.dim ? M.dim.sample(now0).value : 1 - dimTo, dimS = new Spring(saved);
     const outB = (!sw && M.bars.get(outKey)) || {o: new Spring(1), mode: 'dematerialize' as const, at: -Infinity};
     const inKept = sw ? undefined : M.bars.get(inKey), inB = inKept ?? {o: new Spring(0), mode: 'materialize' as const, at: Infinity};
-    const outT = (!sw && M.titles.get(outKey)) || new Spring(1), inT = (!sw && M.titles.get(inKey)) || new Spring(0);
     const rev = !sw && M.shared && M.shared.out === inKey && M.shared.inc === outKey ? M.shared : null;
     const tb0 = rev ? 1 - rev.tb : 0, m0 = rev ? 1 - rev.m : 0, x0 = rev ? 1 - rev.x : 0;
     const track = new Spring(0);
     let trackV: number | undefined;
     if (sw && M.cards.has(t.keys.top)) { const c = M.cards.get(t.keys.top)!.sample(now0); track.set(c.value / W); trackV = c.velocity / W; }
     for (const k of [...M.cards.keys()]) if (!ghosted(k)) M.cards.delete(k);
-    M.dim = null; M.bars.clear(); M.titles.clear(); M.shared = null;
+    M.dim = null; M.bars.clear(); M.shared = null;
     if (!sw) {
       M.cards.set(t.keys.top, topS); M.cards.set(t.keys.under, underS); M.dim = dimS;
-      M.bars.set(outKey, outB); M.bars.set(inKey, inB); M.titles.set(outKey, outT); M.titles.set(inKey, inT);
+      M.bars.set(outKey, outB); M.bars.set(inKey, inB);
     }
     let start: number | null = null, lastTb = tb0, lastSh: Shared = {m: m0, t: null, x: x0};
     const register = (now: number) => {
       start = now;
       for (const [s, r] of [[topS, role(true)], [underS, role(false)]] as const) s.to(r.to, PAGE_SPRING, now, s.sample(now).velocity + PAGE.velocity * r.span);
       dimS.to(dimTo, PAGE_SPRING, now, PAGE.velocity * (dimTo - saved));
-      outB.o.to(0, BARS_SPRING, now); outT.to(0, BARS_SPRING, now); inT.to(1, BARS_SPRING, now);
-      inB.at = inKept ? now : now + BARS.incoming * 1000; inB.o.to(1, BARS_SPRING, inB.at);
+      const fades = platterFades.current, spring = fades ? PLATTER_SPRING : BARS_SPRING, onset = now + TOOLBAR.onset[t.op] * 1000;
+      outB.at = fades ? onset : now; outB.o.to(0, spring, outB.at);
+      inB.at = inKept && !fades ? now : fades ? onset : now + BARS.incoming * 1000; inB.o.to(1, spring, inB.at);
     };
-    const place = (top: number, under: number, dim: number, bo: number, bi: number | null, to: number | undefined, ti: number | undefined, sh: Shared | null) => {
+    const place = (top: number, under: number, dim: number, bo: number, bi: number | null, sh: Shared | null) => {
       present(page(t.top), {x: px(top)});
       present(page(t.under), {x: under});
       present(q(':scope > [data-lg-nav-dim]'), {opacity: dim});
-      present(titleGroup(incoming), {opacity: ti}); present(titleGroup(outgoing), {opacity: to});
       for (const i of [t.top, t.under]) {
         const g = titleGroup(i); if (g) g.toggleAttribute('data-lg-below-card', i === t.under);
         const dg = drawerGroup(i);
         if (dg) {
           dg.toggleAttribute('data-lg-below-card', i === t.under);
-          present(dg, {x: i === t.top ? px(top) : under, opacity: sw ? undefined : (i === outgoing ? bo : bi ?? 0)});
+          present(dg, {x: i === t.top ? px(top) : under, opacity: sw ? undefined : Math.max(0, Math.min(1, i === outgoing ? bo : bi ?? 0))});
         }
       }
       const mt = matched();
-      for (const g of mt?.out ?? platters(outgoing)) { present(g, outB.mode === 'dematerialize' ? {dematerialize: bo} : {dematerialize: undefined, materialize: bo}); contentOf(g, bo); }
-      for (const g of mt?.inc ?? []) {
+      const fades = platterFades.current;
+      if (fades) { for (const g of mt?.out ?? platters(outgoing)) fadeAt(g, bo); for (const g of mt?.inc ?? []) fadeAt(g, bi ?? 0); }
+      else for (const g of mt?.out ?? platters(outgoing)) { present(g, outB.mode === 'dematerialize' ? {dematerialize: bo} : {dematerialize: undefined, materialize: bo}); contentOf(g, bo); }
+      for (const g of fades ? [] : mt?.inc ?? []) {
         present(g, bi === null ? {dematerialize: 0, materialize: undefined} : inB.mode === 'materialize' ? {dematerialize: undefined, materialize: bi} : {dematerialize: bi, materialize: undefined});
         contentOf(g, bi ?? 0);
       }
@@ -359,14 +380,13 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       present(title(t.under), {x: under * PAGE.parallax * W / P});
     };
     const pose = (now: number) => {
-      const s = (now - (start ?? now)) / 1000, bi = now < inB.at ? null : inB.o.sample(now).value, bo = outB.o.sample(now).value;
-      const to = outT.sample(now).value, ti = inT.sample(now).value;
+      const s = (now - (start ?? now)) / 1000, bi = now < inB.at && !inKept ? null : inB.o.sample(now).value, bo = outB.o.sample(Math.max(now, platterFades.current ? outB.at : now)).value;
       const {value: tbv, envelope} = underdamped(TOOLBAR.response, TOOLBAR.damping, s - TOOLBAR.onset[t.op]), tb = lastTb = tb0 + (1 - tb0) * tbv;
-      place(topS.sample(now).value, underS.sample(now).value, dimS.sample(now).value, bo, bi, to, ti, lastSh = sharedAt(s, m0, x0)); from(true); topEdges(true);
+      place(topS.sample(now).value, underS.sample(now).value, dimS.sample(now).value, bo, bi, lastSh = sharedAt(s, m0, x0)); from(true); topEdges(true);
       const both = hasBar(incoming) && hasBar(outgoing);
       if (!both) { barAt(hasBar(incoming) ? tb : 1 - tb); faded = true; } else if (faded) { barAt(null); faded = false; }
       edges(s >= TOOLBAR.edges[t.op] ? hasBar(incoming) : hasBar(outgoing));
-      return pageSettled(topS, now, W) && pageSettled(underS, now, P) && Math.abs(bo) < 1e-3 && bi !== null && 1 - bi < 1e-3 && Math.abs(to) < 1e-3 && 1 - ti < 1e-3
+      return pageSettled(topS, now, W) && pageSettled(underS, now, P) && Math.abs(bo) < 1e-3 && bi !== null && 1 - bi < 1e-3
         && envelope < 1e-3 && pairsSettled(s);
     };
     let faded = false;
@@ -380,18 +400,20 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       if (sw.released && released === null) { released = now; origin = now; track.to(sw.released.target, SWIPE.release, now, sw.released.velocity); }
       else if (released === null && track.target !== rubberBand(sw.u)) { track.to(rubberBand(sw.u), SWIPE.track, now, trackV); trackV = undefined; }
       const {value: q, settled} = track.sample(now), popping = released !== null && sw.released!.target === 1;
-      const r = popping ? (now - released!) / 1000 : 0, a = critical(BARS.response, r), ai = popping && r >= BARS.incoming ? critical(BARS.response, r - BARS.incoming) : null;
+      const r = popping ? (now - released!) / 1000 : 0;
+      const pl = platterFades.current ? underdamped(TOOLBAR.response, TOOLBAR.damping, r - TOOLBAR.onset.pop) : null;
+      const a = pl ? pl.value : critical(BARS.response, r), ai = !popping ? null : pl ? pl.value : r >= BARS.incoming ? critical(BARS.response, r - BARS.incoming) : null;
       let tbSettled: boolean;
       if (!restoring) { const h = underdamped(TOOLBAR.response, TOOLBAR.damping, (now - began) / 1000 - TOOLBAR.onset.pop); tb = h.value; tbSettled = h.envelope < 1e-3; }
       else { const h = underdamped(TOOLBAR.response, TOOLBAR.damping, (now - restoring.at) / 1000); tb = restoring.from * (1 - h.value); tbSettled = h.envelope < 1e-3; }
       if (popping && heldM === null) heldM = Math.max(0, lastQ) / 2;
       lastQ = q;
-      place(W * q, -P * (1 - q), 1 - q, popping ? 1 - a : 1, ai, undefined, undefined, popping ? sharedAt(r, heldM!) : {m: Math.max(0, q) / 2, t: null, x: 0}); topEdges(popping);
+      place(W * q, -P * (1 - q), 1 - q, popping ? 1 - a : 1, ai, popping ? sharedAt(r, heldM!) : {m: Math.max(0, q) / 2, t: null, x: 0}); topEdges(popping);
       if (popping && barIn === null && hasBar(incoming)) { barIn = released!; commit(() => { setBarKey((n) => n + 1); setBarSwapped(true); }); }
       const inBar = barIn === null ? null : underdamped(TOOLBAR.response, TOOLBAR.damping, (now - barIn) / 1000 - TOOLBAR.swipeIn);
       barAt(inBar ? inBar.value : 1 - tb); edges(restoring ? null : inBar !== null);
       if (released === null || !settled) return null;
-      if (popping) return 1 - a < 1e-3 && ai !== null && 1 - ai < 1e-3 && tbSettled && (!inBar || inBar.envelope < 1e-3) && pairsSettled(r) ? 'pop' : null;
+      if (popping) return (pl ? pl.envelope < 1e-3 : 1 - a < 1e-3 && ai !== null && 1 - ai < 1e-3) && tbSettled && (!inBar || inBar.envelope < 1e-3) && pairsSettled(r) ? 'pop' : null;
       if (!restoring) { restoring = {at: now, from: tb}; return null; }
       return tbSettled ? 'cancel' : null;
     };
@@ -400,12 +422,12 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
         present(page(i), {x: undefined}); present(title(i), {x: undefined}); present(titleGroup(i), {opacity: undefined}); titleGroup(i)?.removeAttribute('data-lg-below-card');
         const dg = drawerGroup(i); if (dg) { present(dg, {x: undefined, opacity: undefined}); dg.removeAttribute('data-lg-below-card'); }
         barAt(null); edges(null); from(false); topEdges(null);
-        for (const g of platters(i)) present(g, {dematerialize: undefined, materialize: undefined, glass: undefined});
+        for (const g of platters(i)) present(g, {dematerialize: undefined, materialize: undefined, glass: undefined, scale: undefined, layer: undefined});
         content(i, null);
       }
       for (const p of match?.pairs ?? []) carry(p, null);
     };
-    if (sw) { const q0 = track.target; place(W * q0, -P * (1 - q0), 1 - q0, 1, null, undefined, undefined, {m: 0, t: null, x: 0}); barAt(1); edges(false); } else pose(now0);
+    if (sw) { const q0 = track.target; place(W * q0, -P * (1 - q0), 1 - q0, 1, null, {m: 0, t: null, x: 0}); barAt(1); edges(false); } else pose(now0);
     const remove = addTicker((now) => {
       if (!sw && start === null) register(now);
       if (!sw) origin = start;
@@ -413,9 +435,9 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       if (sw ? !end : !pose(now)) return true;
       ended = true; reset();
       for (const k of [t.keys.top, t.keys.under]) M.cards.delete(k);
-      M.dim = null; M.bars.clear(); M.titles.clear(); M.shared = null;
+      M.dim = null; M.bars.clear(); M.shared = null;
       const own = match?.inc ?? platters(incoming), until = origin === null ? 0 : origin + BARS.removal * 1000;
-      if (own.length && (!sw || end === 'pop') && inB.mode === 'materialize' && now < until) {
+      if (own.length && !platterFades.current && (!sw || end === 'pop') && inB.mode === 'materialize' && now < until) {
         const set = (v: number | undefined) => { for (const g of own) present(g, {materialize: v}); };
         set(1);
         const off = addTicker((n) => { if (n < until) return true; set(undefined); lingering.current = null; return false; }, scope);
@@ -484,6 +506,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
   entries.sort((a, b) => a.index - b.index || Number(a.page) - Number(b.page));
   rendered.current = new Map(entries.map((e) => [e.key, {node: e.node, index: e.index}]));
   return (
+    <TabReselect.Provider value={null}>
     <NavCtx.Provider value={{path, set: onPathChange as (p: unknown[]) => void}}>
     <div ref={root} data-lg-nav-stack="" style={{position: 'absolute', inset: 0, touchAction: 'pan-y', userSelect: 'none', WebkitUserSelect: 'none'}}>
       {entries.flatMap(({key, node, index: i, page}) => {
@@ -498,7 +521,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
               style={{position: 'absolute', top: 0, bottom: 0, left: 0, width: '100%', visibility: show ? undefined : 'hidden'}}>
               {
 }
-              {opaque && <GlassLayer aria-hidden style={{position: 'absolute', inset: 0, background: scheme === 'dark' ? '#000' : '#fff', pointerEvents: 'none'}} />}
+              {opaque && <GlassLayer aria-hidden style={{position: 'absolute', inset: 0, background: scheme === 'dark' ? (opaque === 'elevated' ? 'rgb(28 28 30)' : '#000') : '#fff', pointerEvents: 'none'}} />}
               {node}
             </div>
           </PageCtx.Provider>,
@@ -510,6 +533,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       <TabBarReporter store={store} index={t ? t.top : depth} />
     </div>
     </NavCtx.Provider>
+    </TabReselect.Provider>
   );
 }
 
@@ -522,9 +546,11 @@ function TabBarReporter({store, index}: {store: Store; index: number}) {
 }
 
 /** A page of a `<NavigationStack>`: its content scrolls under the bar, which shows its `title` ('inline' or a collapsing 'large' title), its `leading` and `trailing` items (`<ToolbarGroup>`s: a sheet's Cancel and Save), and its `toolbar` at the bottom. `search`: a `<SearchBar>` in the bar's drawer, under the title (it moves up into the bar while searching); as the `toolbar` a `<SearchBar>` is placed automatically: the bottom bar on a phone, on an iPad (`idiom="pad"`) a trailing field in the navigation bar at regular width and the drawer at compact width. `tabBar="hidden"` hides a tab bar while it is shown. `contentTop` (an inline page): where its content starts, pt into it, for the top edge's visibility (a Form's: the bar's bottom, its content inset; the edge shows once content scrolls under the bar). */
-export function NavigationPage({title, titleDisplayMode = 'inline', leading, trailing, toolbar, search, tabBar, edgeEffect = 'soft', scrollRef, background, contentTop, children}: {title?: string; titleDisplayMode?: 'inline' | 'large';
+export function NavigationPage({title, titleDisplayMode = 'inline', leading, trailing, toolbar, search, tabBar, edgeEffect = 'automatic', scrollRef, background, contentTop, children}: {title?: string; titleDisplayMode?: 'inline' | 'large';
   leading?: ReactNode; trailing?: ReactNode; toolbar?: ReactNode; search?: ReactNode; tabBar?: 'visible' | 'hidden'; edgeEffect?: ScrollEdgeEffect; scrollRef?: Ref<HTMLDivElement>; background?: string; contentTop?: number; children?: ReactNode}) {
   const ctx = useContext(PageCtx), pocket = useId(), large = titleDisplayMode === 'large' && !!title;
+  const navPagePlatform = useGlassPlatform(), drawerH = drawerMetrics(navPagePlatform).height;
+  const navPlatformRef = useRef(navPagePlatform); navPlatformRef.current = navPagePlatform;
   if (!ctx) throw new Error('<NavigationPage> must be a page of a <NavigationStack>');
   const {store, index} = ctx;
   const frame = useBarFrame(), dy = frame.top - BAR.top, margin = frame.margin ?? 16;
@@ -532,16 +558,27 @@ export function NavigationPage({title, titleDisplayMode = 'inline', leading, tra
   const scroller = useRef<HTMLDivElement | null>(null), largeTitle = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null), scheme = useGlassScheme(), scope = useFrameScope();
   const setScroller = (el: HTMLDivElement | null) => { scroller.current = el; if (typeof scrollRef === 'function') scrollRef(el); else if (scrollRef) (scrollRef as {current: HTMLDivElement | null}).current = el; };
   const idiom = useGlassIdiom(), sizeClass = useGlassSizeClass();
-  const auto = idiom === 'pad' && isValidElement(toolbar) && toolbar.type === SearchBar ? toolbar.props as SearchBarProps : null, inline = auto && sizeClass === 'regular' ? auto : undefined;
+  const auto = idiom === 'pad' && isValidElement(toolbar) && toolbar.type === SearchBar ? toolbar.props as SearchBarProps : null;
   if (auto) toolbar = undefined;
-  const searchProps = isValidElement(search) && search.type === SearchBar ? search.props as SearchBarProps : auto && !inline ? auto : null;
-  const navRef = useRef({dy, large, hasSearch: !!searchProps});
-  navRef.current = {dy, large, hasSearch: !!searchProps};
+  const tabSearch = useContext(TabSearchContext), regular = sizeClass === 'regular';
+  const ownDrawer = isValidElement(search) && search.type === SearchBar ? search.props as SearchBarProps : null;
+  const inherited = index === 0 && !ownDrawer ? tabSearch : null;
+  const inline: (SearchBarProps & {room?: number}) | undefined = regular ? auto ?? inherited ?? undefined : undefined;
+  const searchProps = ownDrawer ?? (regular ? null : auto ?? inherited);
+  const navRef = useRef({dy, large, hasSearch: !!searchProps, drawerH});
+  navRef.current = {dy, large, hasSearch: !!searchProps, drawerH};
   const [drawer] = useState(() => ({fade: {large: 1, content: 1}, shift: 0, done: false, completions: 0, focusing: false, write: () => {}}));
   const [host] = useState<DrawerHost>(() => ({
     top: () => BAR.top + navRef.current.dy + (titles.height && navRef.current.large ? titles.height : BAR.inline),
     under: () => navRef.current.large && (scroller.current?.scrollTop ?? 0) >= LARGE.collapse,
-    progress: (v, focusing) => {
+    progress: (v, focusing, seconds) => {
+      const motion = navPlatformRef.current.searchDrawer?.motion;
+      if (motion && seconds !== undefined) {
+        const fade = focusing ? 1 - springStep(1, motion.fadeOut, seconds) : springStep(1, motion.fadeIn, seconds - motion.fadeInDelay);
+        drawer.fade.large = fade; drawer.fade.content = fade; drawer.shift = v; drawer.focusing = focusing; drawer.done = false;
+        drawer.write();
+        return;
+      }
       const out = Math.max(0, 1 - v / DRAWER.fade), back = Math.min(1, Math.max(0, (1 - v - (1 - DRAWER.fade)) / DRAWER.fade));
       drawer.fade.large = focusing ? out : back; drawer.fade.content = focusing ? out : 1; drawer.shift = v; drawer.focusing = focusing; drawer.done = false;
       drawer.write();
@@ -559,35 +596,47 @@ export function NavigationPage({title, titleDisplayMode = 'inline', leading, tra
     drawer.fade.large = 1; drawer.fade.content = 1; drawer.shift = 0; drawer.focusing = false; drawer.done = false;
     const bars = `[data-lg-bars="${CSS.escape(pocket)}"]`, hit = document.querySelector<HTMLElement>(`${bars} [data-lg-nav-hit]`);
     present(document.querySelector<HTMLElement>(`${bars} [data-lg-nav-content]`), {opacity: undefined, glass: undefined});
-    if (hit) hit.style.height = `${(large ? titles.height : BAR.inline) + (has ? DRAWER.height : 0)}px`;
+    if (hit) hit.style.height = `${(large ? titles.height : BAR.inline) + (has ? drawerH : 0)}px`;
+    if (!large) drawer.write();
     if (large) {
       present(largeTitle.current, {opacity: titles.large});
-      if (content.current) content.current.style.paddingTop = `${LARGE.inset + dy + (has ? DRAWER.height : 0)}px`;
+      if (content.current) content.current.style.paddingTop = `${LARGE.inset + dy + (has ? drawerH : 0)}px`;
       if (largeTitle.current) largeTitle.current.style.top = `${LARGE.top + dy}px`;
-      scroller.current?.setAttribute('data-lg-content-top', String(has ? LARGE.inset + dy + DRAWER.height : LARGE.top + dy));
+      scroller.current?.setAttribute('data-lg-content-top', String(has ? LARGE.inset + dy + drawerH : LARGE.top + dy));
       scroller.current?.removeAttribute('data-lg-edge-bottom');
     }
   }, [!!searchProps]);
   useLayoutEffect(() => { store.set(index, {title, leading, trailing, toolbar, pocket, titles: large ? titles : undefined, tabBar, inline, ...(searchProps ? {drawer: {props: searchProps, host}} : {})}); });
   useLayoutEffect(() => () => store.delete(index), [store, index]);
-  const D = DRAWER_IDIOM[idiom], rise = (h: number) => (h + DRAWER.height - D.focused) * drawer.shift;
+  const D = drawerIdiom(navPagePlatform, idiom), rise = (h: number) => (h + drawerH - D.focused) * drawer.shift;
   const up = rise(large ? titles.height : BAR.inline);
-  const contentTopNow = () => searchProps && !(drawer.focusing && !drawer.done) ? LARGE.inset + dy + DRAWER.height - rise(titles.height) : LARGE.top + dy - rise(titles.height);
+  const contentTopNow = () => searchProps && !(drawer.focusing && !drawer.done) ? LARGE.inset + dy + drawerH - rise(titles.height) : LARGE.top + dy - rise(titles.height);
   drawer.write = () => {
     const bars = `[data-lg-bars="${CSS.escape(pocket)}"]`, hit = document.querySelector<HTMLElement>(`${bars} [data-lg-nav-hit]`), f = drawer.fade.content;
     present(document.querySelector<HTMLElement>(`${bars} [data-lg-nav-content]`), {opacity: f < 1 ? f : undefined, glass: f < 1 ? f : undefined});
-    const idle = (large ? titles.height : BAR.inline) + DRAWER.height;
+    const idle = (large ? titles.height : BAR.inline) + drawerH;
     if (hit && searchProps) hit.style.height = `${idle + (D.focused - idle) * drawer.shift}px`;
-    if (!large) return;
+    if (!large) {
+      const el = scroller.current, up = searchProps ? rise(BAR.inline) : 0, start = contentTop ?? frame.contentTop;
+      if (el && up) { el.dataset.lgRise = ''; el.style.setProperty('--lg-rise', `${-up}px`); }
+      else if (el?.dataset.lgRise !== undefined) { delete el.dataset.lgRise; el.style.removeProperty('--lg-rise'); }
+      if (el && start !== undefined && start !== null) el.setAttribute('data-lg-content-top', String(start - up));
+      return;
+    }
     present(largeTitle.current, {opacity: titles.large * drawer.fade.large});
     if (!searchProps) return;
     const up = rise(titles.height);
-    if (content.current) content.current.style.paddingTop = `${LARGE.inset + dy + DRAWER.height - up}px`;
+    if (content.current) content.current.style.paddingTop = `${LARGE.inset + dy + drawerH - up}px`;
     if (largeTitle.current) largeTitle.current.style.top = `${LARGE.top + dy - up}px`;
     scroller.current?.setAttribute('data-lg-content-top', String(contentTopNow()));
     if (drawer.focusing && !drawer.done) scroller.current?.setAttribute('data-lg-edge-bottom', String(frame.top + D.top + DRAWER.h - titles.height * (1 - drawer.shift)));
     else scroller.current?.removeAttribute('data-lg-edge-bottom');
   };
+  useLayoutEffect(() => { if (searchProps && drawer.shift) drawer.write(); }, [drawerH, D.focused]);
+  const startCollapsed = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (large && searchProps && idiom === 'phone' && navPagePlatform.searchDrawer?.startsCollapsed) startCollapsed.current?.();
+  }, []);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!large || !el) return;
@@ -612,9 +661,9 @@ export function NavigationPage({title, titleDisplayMode = 'inline', leading, tra
       if (at !== undefined) { if (lastAt !== null && at > lastAt) velocity = (top - lastTop) / (at - lastAt) * 1000; lastTop = top; lastAt = at; }
       const c = top >= LARGE.collapse, height = at === undefined ? titles.height : barHeight(top, interactive), shrunk = (height < BAR.large) !== (titles.height < BAR.large);
       titles.height = height;
-      const hit = document.querySelector<HTMLElement>(`[data-lg-bars="${CSS.escape(pocket)}"] [data-lg-nav-hit]`), hh = height + (navRef.current.hasSearch ? DRAWER.height : 0);
+      const hit = document.querySelector<HTMLElement>(`[data-lg-bars="${CSS.escape(pocket)}"] [data-lg-nav-hit]`), hh = height + (navRef.current.hasSearch ? navRef.current.drawerH : 0);
       if (hit && hit.style.height !== `${hh}px` && !drawer.shift) hit.style.height = `${hh}px`;
-      host.place?.();
+      host.place?.(animate);
       if (shrunk && (c === titles.collapsed || !animate)) store.set(index, {...store.items.get(index)!, titles});
       if (c === titles.collapsed && animate) return;
       titles.collapsed = c;
@@ -629,7 +678,17 @@ export function NavigationPage({title, titleDisplayMode = 'inline', leading, tra
       store.set(index, {...store.items.get(index)!, titles});
     };
     update(false);
-    const onScroll = (e: Event) => update(true, e.timeStamp);
+    startCollapsed.current = () => {
+      if (!el.clientHeight || el.scrollTop !== 0 || el.scrollHeight - el.clientHeight < LARGE.collapse) return;
+      el.scrollTop = LARGE.collapse;
+      lastTop = el.scrollTop;
+      titles.height = BAR.inline;
+      update(false);
+    };
+    const onScroll = (e: Event) => {
+      if (lastAt === null && el.scrollTop === lastTop && titles.height === BAR.inline) return;
+      update(true, eventTime(e));
+    };
     let user = false;
     const onInput = () => { user = interactive = true; };
     const onEnd = () => {
@@ -643,14 +702,14 @@ export function NavigationPage({title, titleDisplayMode = 'inline', leading, tra
     el.addEventListener('scroll', onScroll, {passive: true});
     el.addEventListener('scrollend', onEnd);
     for (const e of inputs) el.addEventListener(e, onInput, {passive: true});
-    return () => { remove(); el.removeEventListener('scroll', onScroll); el.removeEventListener('scrollend', onEnd); for (const e of inputs) el.removeEventListener(e, onInput); };
+    return () => { startCollapsed.current = null; remove(); el.removeEventListener('scroll', onScroll); el.removeEventListener('scrollend', onEnd); for (const e of inputs) el.removeEventListener(e, onInput); };
   }, [large]);
   const hasLead = frame.leadInset != null || frame.leadVar != null;
   const leadCSS = frame.leadVar ? `var(${frame.leadVar}, ${frame.leadInset ?? 0}px)` : `${frame.leadInset ?? 0}px`;
   return (
     <ScrollView pocketId={pocket} edgeEffect={edgeEffect} scrollRef={setScroller} contentTop={large ? contentTopNow() : contentTop ?? frame.contentTop} lumaLead={frame.leadInset} background={background}>
       {large ? (
-        <div ref={content} style={{position: 'relative', paddingTop: LARGE.inset + dy + (searchProps ? DRAWER.height - up : 0), paddingBottom: LARGE.bottom, ...(hasLead ? {paddingLeft: leadCSS} : null)}}>
+        <div ref={content} style={{position: 'relative', paddingTop: LARGE.inset + dy + (searchProps ? drawerH - up : 0), paddingBottom: LARGE.bottom, ...(hasLead ? {paddingLeft: leadCSS} : null)}}>
           { }
           <GlassLayer ref={largeTitle} data-lg-group="" aria-hidden style={{position: 'absolute', left: 0, top: LARGE.top + dy - up, width: '100%', height: LARGE.collapse, pointerEvents: 'none'}}>
             <span className="lg-nav-title" role="heading" aria-level={1} style={{position: 'absolute', left: hasLead ? `calc(${leadCSS} + ${margin}px)` : margin, top: 11 / 3, fontSize: 34, fontWeight: 700, lineHeight: `${122 / 3}px`,
@@ -736,8 +795,9 @@ const inlinePresentation = (shown: number) => ({opacity: Math.min(1, Math.max(0,
 
 function NavigationBar({title, titles, back, onBack, leading, trailing, moving, drawer, inline}: {title?: string; titles?: Titles; back: boolean; onBack: () => void; leading?: ReactNode; trailing?: ReactNode; moving: boolean; drawer?: Drawer; inline?: SearchBarProps}) {
   const shown = !titles || titles.collapsed, scheme = useGlassScheme(), dpr = useGlassDpr(), frame = useBarFrame(), top = frame.top;
+  const drawerH = drawerMetrics(useGlassPlatform()).height;
   const region = frame.title, hasLead = frame.leadInset != null || frame.leadVar != null, leadCSS = frame.leadVar ? `var(${frame.leadVar}, ${frame.leadInset ?? 0}px)` : `${frame.leadInset ?? 0}px`;
-  const titleRef = useRef<HTMLSpanElement>(null), [lead, setLead] = useState(false);
+  const titleRef = useRef<HTMLSpanElement>(null), [lead, setLead] = useState(false), backTone = useGlassPlatform().navBackTone;
   useLayoutEffect(() => {
     const el = titleRef.current, bar = el?.closest('[data-lg-edge]');
     if (!region || !el || !bar) return;
@@ -749,7 +809,7 @@ function NavigationBar({title, titles, back, onBack, leading, trailing, moving, 
     <div data-lg-edge="top" {...(titles && titles.height < BAR.large ? {'data-lg-hard-bottom': String(top + BAR.inline)} : {})}>
       {
 }
-      {title || back || leading || trailing || drawer || inline ? <GlassLayer data-lg-nav-hit="" aria-hidden style={{position: 'absolute', left: 0, right: 0, top, height: (titles ? titles.height : BAR.inline) + (drawer ? DRAWER.height : 0)}} /> : null}
+      {title || back || leading || trailing || drawer || inline ? <GlassLayer data-lg-nav-hit="" aria-hidden style={{position: 'absolute', left: 0, right: 0, top, height: (titles ? titles.height : BAR.inline) + (drawer ? drawerH : 0)}} /> : null}
       {drawer && <div data-lg-nav-drawer="" {...(moving ? {'data-lg-group': ''} : {})}><DrawerSearchField {...drawer.props} host={drawer.host} large={!!titles} /></div>}
       <Content {...contentProps}>
       {title ? (() => { const h = Math.ceil(TITLE.line * dpr - 1e-9) / dpr, t = top + (TITLE.row - h) / 2, at = Math.floor(t); return (<div data-lg-nav-title="" {...(moving ? {'data-lg-group': ''} : {})}>
@@ -765,14 +825,14 @@ function NavigationBar({title, titles, back, onBack, leading, trailing, moving, 
           <ToolbarGroup key="back" placement="leading" data-lg-nav-back="">
             {
 }
-            <ToolbarItem key="back" aria-label="Back" onClick={onBack} icon={<NamedIcon name="chevron.backward" size={17} variant="back" style={{left: -1 / 6, top: 1 / 6}} />} />
+            <ToolbarItem key="back" aria-label="Back" labelTone={backTone} onClick={onBack} icon={<NamedIcon name="chevron.backward" size={17} variant="back" style={{left: -1 / 6, top: 1 / 6}} />} />
           </ToolbarGroup>
         ) : null}
         {Children.map(leading, (c) => (isValidElement(c) ? cloneElement(c as ReactElement<{placement?: string}>, {placement: 'leading'}) : c))}
         {trailing}
         { }
         {inline && trailing ? <ToolbarSpacer key="search-gap" /> : null}
-        {inline ? (({style: _s, keyboard: _k, ...props}) => <InlineSearchField key="search" {...props} />)(inline) : null}
+        {inline ? (({style: _s, keyboard: _k, ...props}: SearchBarProps & {room?: number}) => <InlineSearchField key="search" {...props} />)(inline) : null}
       </TopBar></TopEdgeMarked.Provider>
       </Content>
     </div>

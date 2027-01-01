@@ -9,12 +9,15 @@ export type RecipeContext = {scheme: Scheme; D: Num; Dmin: Num; pixelLength: Num
 export type Recipe = {
   shadow: {present: boolean; offsetX: Num; offsetY: Num; amount: Num; height: Num; distanceOffset: Num; blurRadius: Num; radius: Num; black: Num; white: Num;
     saturation: Num; fill: RGBA | null; opacity: Num; vibrancy: Num};
-  blur: {present: boolean; radius2: Num; d0: Num; d1: Num; d2: Num; d3: Num; d4: Num; w0: Num; w1: Num; w2: Num; w3: Num; w4: Num; opacity: Num};
+  blur: {present: boolean; radius2: Num; d0: Num; d1: Num; d2: Num; d3: Num; d4: Num; w0: Num; w1: Num; w2: Num; w3: Num; w4: Num; opacity: Num; knots?: 4};
   refraction: {present: boolean; innerHeight: Num; innerAmount: Num; outerHeight: Num; outerAmount: Num; distance0: Num; distance1: Num; opacity: Num};
   face: {present: boolean; opacity: Num; black: Num; white: Num; saturation: Num; fill: RGBA | null};
   bleed: {present: boolean; amount: Num; height: Num; blurRadius: Num; opacity: Num; distance0: Num; distance1: Num; black: Num; white: Num; saturation: Num;
     fill: RGBA | null; darken: boolean};
   sdr: {present: boolean; maxHeadroom: Num; shadowOpacity: Num; holdingWhite: Num; gradient0: Num; gradient1: Num};
+  ext?: {present: boolean; kfAmount: Num; kfAngle: Num; kfColorBias: Num; kfOffset: Num; kfHeight: Num; kfSpread: Num; kfSpreadSDR: Num;
+    ringOffset: Num; ringStroke: Num; ringBlur: Num; ringOpacity: Num; ringMask: Num; fillRadius: Num; fillNormal: Num; fillLighten: Num; fillDarken: Num;
+    maxLuma: Num; maxLumaSDR: Num};
 };
 type Section = keyof Recipe;
 const FIELDS: {[S in Section]: {d: string[]; s: string[]; n?: string[]; fill?: true}} = {
@@ -24,12 +27,14 @@ const FIELDS: {[S in Section]: {d: string[]; s: string[]; n?: string[]; fill?: t
   face: {d: [], s: ['opacity', 'black', 'white', 'saturation'], fill: true},
   bleed: {d: ['amount', 'height', 'blurRadius'], s: ['opacity', 'distance0', 'distance1', 'black', 'white', 'saturation'], fill: true},
   sdr: {d: [], s: ['maxHeadroom', 'shadowOpacity', 'holdingWhite'], n: ['gradient0', 'gradient1']},
+  ext: {d: ['kfAmount', 'kfAngle', 'kfColorBias', 'kfOffset', 'kfHeight', 'kfSpread', 'kfSpreadSDR', 'ringOffset', 'ringStroke', 'ringBlur', 'ringOpacity',
+    'ringMask', 'fillRadius', 'fillNormal', 'fillLighten', 'fillDarken', 'maxLuma', 'maxLumaSDR'], s: []},
 };
 
 
 const EPSILON = 2 ** -26;
 const unit = (t: Num) => t > 1 ? 1 : t >= 0 ? t : 0;
-export function range({at: [start, end], from, to, reverse = false, extension}: Range & {from: Num; to: Num}, x: Num, float: boolean) {
+export function range({at: [start, end], from, to, reverse = false, extension, wide = false}: Range & {from: Num; to: Num}, x: Num, float: boolean) {
   const q = float ? f : (v: Num) => v;
   const mag = (v: Num) => Math.sqrt(v * v);
   let a = q(from), b = q(to);
@@ -42,6 +47,7 @@ export function range({at: [start, end], from, to, reverse = false, extension}: 
     t = unit(t); t = (t * t) * (3 - (t + t));
   } else if (reverse) t = 1 - t;
   t = unit(t);
+  if (wide && float) return f(from + (to - from) * f(t));
   return q(a + q(q(b - a) * q(t)));
 }
 export function floatRange({at: [s0, e0], from, to, reverse = false, extension}: Range & {from: Num; to: Num}, x0: Num) {
@@ -84,15 +90,16 @@ export function merge<T>(base: T, patch: unknown): T {
 
 export function schemeRecipe(p: Platform, c: RecipeContext): Recipe {
   if (!(c.D > 0)) throw new RangeError('Only nonzero regular-section domain implemented');
-  const frost = c.frost ? p.frost[c.frost] : null, spec: RecipeSpec = frost?.recipe ? merge(p.recipe, frost.recipe) : p.recipe;
+  const frost = !c.frost ? null : p.pocket.hardBar ? (c.frost === 2 ? {recipe: p.pocket.hardBar.recipe, luminance: undefined} : null) : p.frost[c.frost], spec: RecipeSpec = frost?.recipe ? merge(p.recipe, frost.recipe) : p.recipe;
   const d = (v: Value) => value(v, c, false), s = (v: Value) => value(v, c, true);
   const {shadow: sh, blur: bl, refraction: rf, face: fa, bleed: be, sdr} = spec;
   const r: Recipe = {
     shadow: {present: true, offsetX: d(sh.offset[0]), offsetY: d(sh.offset[1]), amount: d(sh.amount), height: d(sh.height), distanceOffset: d(sh.distanceOffset),
       blurRadius: d(sh.blurRadius), radius: d(sh.radius), black: s(sh.black), white: s(sh.white), saturation: s(sh.saturation), fill: colour(sh.fill, c.scheme),
       opacity: s(sh.opacity), vibrancy: d(sh.vibrancy)},
-    blur: {present: true, radius2: d(bl.radius) * 2, d0: d(bl.distances[0]), d1: d(bl.distances[1]), d2: d(bl.distances[2]), d3: d(bl.distances[3]), d4: d(bl.distances[4]),
-      w0: s(bl.weights[0]), w1: s(bl.weights[1]), w2: s(bl.weights[2]), w3: s(bl.weights[3]), w4: s(bl.weights[4]), opacity: s(bl.opacity)},
+    blur: {present: true, radius2: d(bl.radius) * 2, d0: d(bl.distances[0]), d1: d(bl.distances[1]), d2: d(bl.distances[2]), d3: d(bl.distances[3]),
+      d4: d(bl.distances[4] ?? bl.distances[3]), w0: s(bl.weights[0]), w1: s(bl.weights[1]), w2: s(bl.weights[2]), w3: s(bl.weights[3]),
+      w4: s(bl.weights[4] ?? bl.weights[3]), opacity: s(bl.opacity), ...bl.distances.length === 4 ? {knots: 4 as const} : {}},
     refraction: {present: true, innerHeight: d(rf.innerHeight), innerAmount: d(rf.innerAmount), outerHeight: d(rf.outerHeight), outerAmount: d(rf.outerAmount),
       distance0: d(rf.distance0), distance1: d(rf.distance1), opacity: s(rf.opacity)},
     face: {present: true, opacity: s(fa.opacity), black: s(fa.black), white: s(fa.white), saturation: s(fa.saturation), fill: colour(fa.fill, c.scheme)},
@@ -100,6 +107,11 @@ export function schemeRecipe(p: Platform, c: RecipeContext): Recipe {
       distance1: s(be.distance1), black: s(be.black), white: s(be.white), saturation: s(be.saturation), fill: colour(be.fill, c.scheme), darken: pick(be.darken, c.scheme)},
     sdr: {present: true, maxHeadroom: s(sdr.maxHeadroom), shadowOpacity: s(sdr.shadowOpacity), holdingWhite: s(sdr.holdingWhite), gradient0: d(sdr.gradient0), gradient1: d(sdr.gradient1)},
   };
+  const x = spec.ext;
+  if (x) r.ext = {present: true, kfAmount: d(x.highlight.amount), kfAngle: d(x.highlight.angle), kfColorBias: d(x.highlight.colorBias), kfOffset: d(x.highlight.offset),
+    kfHeight: d(x.highlight.height), kfSpread: d(x.highlight.spread), kfSpreadSDR: d(x.highlight.spreadSDR), ringOffset: d(x.ring.offset), ringStroke: d(x.ring.strokeWidth),
+    ringBlur: d(x.ring.blurRadius), ringOpacity: d(x.ring.opacity), ringMask: d(x.ring.mask), fillRadius: d(x.blurFill.radius), fillNormal: d(x.blurFill.normal),
+    fillLighten: d(x.blurFill.lighten), fillDarken: d(x.blurFill.darken), maxLuma: d(x.maxLuma.hdr), maxLumaSDR: d(x.maxLuma.sdr)};
   const diffusion = p.diffusion.increased ? p.diffusion.face : null;
   if (diffusion) {
     r.face.black = s(diffusion.black); r.face.white = s(diffusion.white); r.face.saturation = s(diffusion.saturation);
@@ -142,6 +154,7 @@ export function blend(entries: {recipe: Recipe; weight: Num}[]): Recipe {
   if (entries.length === 1 && entries[0].weight === 1) return entries[0].recipe;
   const out = {} as Record<Section, Record<string, unknown>>;
   for (const section of Object.keys(FIELDS) as Section[]) {
+    if (!entries[0].recipe[section]) continue;
     const fields = FIELDS[section], o: Record<string, unknown> = {}, at = (e: {recipe: Recipe}) => e.recipe[section] as unknown as Record<string, Num>;
     let any = false;
     for (const k of fields.d) { let n: Num | undefined; for (const e of entries) { const t = at(e)[k] * e.weight; n = n === undefined ? t : n + t; } o[k] = n; any ||= n !== 0; }
@@ -166,6 +179,7 @@ export function blend(entries: {recipe: Recipe; weight: Num}[]): Recipe {
     if (!any) { for (const k of [...fields.d, ...fields.s, ...fields.n ?? []]) o[k] = 0; if (fields.fill) o.fill = null; if (section === 'bleed') o.darken = false; }
     out[section] = o;
   }
+  if (entries[0].recipe.blur.knots) out.blur.knots = entries[0].recipe.blur.knots;
   return out as unknown as Recipe;
 }
 
@@ -212,9 +226,18 @@ export function recipeInputs(r: Recipe): Inputs {
   i.inputBleedColorMatrixFillColor = fillInput(be.present ? be.fill : null);
   i.inputShadowOffset = {width: sh.offsetX, height: sh.offsetY};
   i.inputSourceSublayerName = '@0';
+  if (bl.knots === 4) { delete i.inputBlurDistance4; delete i.inputBlurOpacity4; }
+  const x = r.ext;
+  if (x) Object.assign(i, {inputKeyFillHighlightAmount: x.kfAmount, inputKeyFillHighlightAngle: x.kfAngle, inputKeyFillHighlightColorBias: x.kfColorBias,
+    inputKeyFillHighlightEffectOffset: x.kfOffset, inputKeyFillHighlightHeight: x.kfHeight, inputKeyFillHighlightSpread: x.kfSpread,
+    inputKeyFillHighlightSpreadSDR: x.kfSpreadSDR, inputRingShadowOffset: x.ringOffset, inputRingShadowStrokeWidth: x.ringStroke,
+    inputRingShadowBlurRadius: x.ringBlur, inputRingShadowOpacity: x.ringOpacity, inputRingShadowMask: x.ringMask, inputBlurFillBlurRadius: x.fillRadius,
+    inputBlurFillNormalOpacity: x.fillNormal, inputBlurFillLightenOpacity: x.fillLighten, inputBlurFillDarkenOpacity: x.fillDarken,
+    inputFaceColorMatrixMaxLuma: x.maxLuma, inputFaceColorMatrixMaxLumaSDR: x.maxLumaSDR});
   return i;
 }
 
+export const ringReach = (blur: Num, stroke: Num, opacity: Num) => (blur + stroke) * expansion(opacity);
 function expansion(opacity: Num) {
   const v = f(opacity);
   if (v >= 0.505) return ((Math.min(v, 1) - 0.505) / 0.495) * 0.05 + 1.65;
@@ -248,6 +271,9 @@ export function outputRange(r: Recipe) {
     merge(low, high);
   }
   if (fa.present && fa.opacity !== 0) merge(-1, 1);
+  const x = r.ext;
+  if (x?.present && x.ringOpacity !== 0) merge(0, ringReach(x.ringBlur, x.ringStroke, x.ringOpacity));
+  if (x?.present && x.kfAmount !== 0 && fa.present && fa.opacity !== 0) merge(-1, 1 - x.kfOffset);
   return {lower, upper};
 }
 
@@ -262,4 +288,21 @@ export function providerMargin(r: Recipe) {
   const refraction = rf.innerAmount >= 0 ? mx(rf.innerAmount, outer) : outer >= 0 ? outer : 0;
   const bleed = be.opacity > 0 ? Math.abs(be.amount) : Math.abs(be.amount) * 0;
   return mx(mx(mx(shadow, blur), refraction), bleed);
+}
+
+export function inputsRange(i: Record<string, unknown>) {
+  const n = (k: string) => typeof i[k] === 'number' ? i[k] as number : 0, has = (k: string) => typeof i[k] === 'number';
+  const d = [0, 1, 2, 3, 4].map((k) => has(`inputBlurDistance${k}`) ? n(`inputBlurDistance${k}`) : n('inputBlurDistance3'));
+  const w = [0, 1, 2, 3, 4].map((k) => has(`inputBlurOpacity${k}`) ? n(`inputBlurOpacity${k}`) : n('inputBlurOpacity3'));
+  const r = {
+    shadow: {present: true, opacity: n('inputShadowOpacity'), distanceOffset: n('inputShadowDistanceOffset'), height: n('inputShadowHeight'), radius: n('inputShadowRadius')},
+    blur: {present: true, opacity: 1, radius2: n('inputBlurRadius') * 2, d0: d[0], d1: d[1], d3: d[3], d4: d[4], w0: w[0], w1: w[1], w3: w[3], w4: w[4]},
+    refraction: {present: true, innerHeight: n('inputInnerRefractionHeight'), innerAmount: n('inputInnerRefractionAmount'), outerHeight: n('inputOuterRefractionHeight'),
+      outerAmount: n('inputOuterRefractionAmount'), opacity: n('inputRefractionOpacity'), distance0: n('inputRefractionDistance0'), distance1: n('inputRefractionDistance1')},
+    bleed: {present: true, opacity: n('inputBleedOpacity'), amount: n('inputBleedAmount'), height: n('inputBleedHeight'), distance0: n('inputBleedDistance0'), distance1: n('inputBleedDistance1')},
+    face: {present: true, opacity: has('inputFaceOpacity') ? n('inputFaceOpacity') : 1},
+    ext: has('inputRingShadowOpacity') ? {present: true, ringOpacity: n('inputRingShadowOpacity'), ringBlur: n('inputRingShadowBlurRadius'), ringStroke: n('inputRingShadowStrokeWidth'),
+      kfAmount: n('inputKeyFillHighlightAmount'), kfOffset: n('inputKeyFillHighlightEffectOffset')} : undefined,
+  };
+  return outputRange(r as unknown as Recipe);
 }

@@ -1,7 +1,9 @@
+import {Button as BaseButton} from '@base-ui/react/button';
 import {Tabs} from '@base-ui/react/tabs';
 import {Children, Fragment, createContext, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode} from 'react';
-import {Glass, GlassContainer, GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassFlexReset, useGlassPlatform, useGlassPose, useGlassScheme, useGlassSizeClass, useIcon, useTouchAction, Vibrant, useSafeArea} from './react';
+import {Glass, GlassContainer, GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassFlexReset, useGlassIdiom, useGlassPlatform, useGlassPose, useGlassScheme, useGlassSizeClass, useIcon, useSwitchPages, useTouchAction, Vibrant, useSafeArea} from './react';
 import {TopTabBar, type TabSectionGroup} from './tabBarTop';
+import {TabSearchContext} from './search';
 import {fallbackFrame} from './iconFallback';
 import {toneCSS, type GlassScheme} from './palette';
 import type {LensFrame} from './lensGPU';
@@ -11,12 +13,9 @@ import {localPoint, usePressHighlight, type PressHighlight} from './highlight';
 import {lensClock, springAt, useLiquidLens, type LensSpec, type LensSpring} from './liquidLens';
 
 const LABEL = 10, MEDIUM = 500, SEMIBOLD = 600;
-export const TAB_SELECTION: Record<'light' | 'dark', number[]> = {
-  light: [1.185, -0.05, -0.005, 0, -0.2, -0.015, 1.15, -0.005, 0, -0.2, -0.015, -0.05, 1.195, 0, -0.2, 0, 0, 0, 1, 0],
-  dark: [1.082, -0.113, -0.011, 0, 0.135, -0.034, 1.003, -0.011, 0, 0.135, -0.034, -0.113, 1.105, 0, 0.135, 0, 0, 0, 1, 0],
-};
 
 export const TabBarVisibility = createContext<((hidden: boolean) => void) | null>(null);
+export const TabReselect = createContext<((popToRoot: () => boolean) => () => void) | null>(null);
 
 /** Props of `Tab`. */
 export type TabProps<T> = {
@@ -30,7 +29,8 @@ export type TabProps<T> = {
   children?: ReactNode;
   /** Dimmed; it can't be selected. */
   disabled?: boolean;
-  /** 'search': a circle of its own after the bar; selected, the bar shrinks beside a search field. */
+  /** 'search' opens a field in the default compact bar. With a unified bar or at regular width,
+   *  give this tab a `<NavigationStack>` with a root `<NavigationPage>` to host the field. */
   role?: 'search'};
 /** A tab of a `<TabView>`: its page and its item in the bar. Renders nothing itself. */
 export function Tab<T>(_: TabProps<T>): null { return null; }
@@ -44,49 +44,54 @@ export type TabSectionProps = {
 /** A group of `<Tab>`s in a `<TabView sidebarAdaptable>` sidebar (SwiftUI's `TabSection`). Renders nothing itself. */
 export function TabSection(_: TabSectionProps): null { return null; }
 
-export function tabBarLayout(text: number[], image: number[], screen: {w: number; h: number}, safe: [number, number, number, number], search = false, fill = false) {
-  const n = text.length, outer = 21, height = 62, minimum = 54, variable = n > 3, extra = variable ? 12 : 0;
-  let inset = n > 4 ? 15 : 24, spacing = variable ? 0 : 32;
+export function tabBarLayout(text: number[], image: number[], screen: {w: number; h: number}, safe: [number, number, number, number], search = false, fill = false, phone = true) {
+  const n = text.length, outer = 21, height = 62, minimum = 54, spread = n + (phone && search ? 1 : 0) > 3 || (phone && fill), extra = spread ? 12 : 0;
+  let inset = n > 4 ? 15 : 24, spacing = spread ? 0 : 32;
   const natural = text.map((t, i) => Math.max(minimum, Math.max(t, image[i] ?? 0) + extra));
   const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
-  const ideal = 2 * inset + (n - 1) * spacing + (variable ? sum(natural) : n * Math.max(...natural));
-  const available = screen.w - safe[1] - safe[3] - 2 * outer - (search ? height + 8 : 0), width = Math.max(8, variable || search || fill ? available : Math.min(available, ideal));
-  let inner = width - 2 * inset, widths = [...natural], equal = !variable, distribute = variable || search || fill;
+  const ideal = 2 * inset + (n - 1) * spacing + n * Math.max(...natural);
+  const padFill = !phone && (search || fill);
+  const available = screen.w - safe[1] - safe[3] - 2 * outer - (search ? height + 8 : 0), width = Math.max(8, spread || padFill ? available : Math.min(available, ideal));
+  let inner = width - 2 * inset, widths = [...natural], equal = true, distribute = spread || padFill;
   const maximum = Math.min(inner, Math.max(...natural));
-  let cell = Math.min(maximum, (inner - (n - 1) * (variable ? 2 : spacing)) / n);
-  if (variable) {
+  let cell = Math.min(maximum, (inner - (n - 1) * (spread ? 2 : spacing)) / n);
+  if (spread) {
     const room = n > 1 ? (inner - sum(natural)) / (n - 1) : Infinity;
     if (room < 14) { distribute = false; inset = Math.min(inset, 14); inner = width - 2 * inset; }
     else if (maximum > minimum) { distribute = maximum <= (inner - (n - 1) * 2) / n; inset = Math.min(inset, 18); inner = width - 2 * inset; }
     if (distribute && n > 1) cell = Math.max(cell, inner / n - (inset - 4));
     equal = distribute;
-  } else if ((search || fill) && n > 1) cell = inner / n - (inset - 4);
+  } else if (padFill && n > 1) cell = inner / n - (inset - 4);
   if (equal) widths = widths.map(() => cell);
   let total = sum(widths); const excess = total - inner + (distribute ? 0 : (n - 1) * spacing);
   if (excess > 0) { widths = widths.map((w) => w - excess / n); total = sum(widths); }
-  if (distribute && n > 1) spacing = (inner - total) / (n - 1);
+  if ((distribute || (phone && spread)) && n > 1) spacing = (inner - total) / (n - 1);
   const grow = inset - 4; let x = inset;
   const buttons = widths.map((w) => { const b = {x: x - grow, y: 4, w: w + 2 * grow, h: height - 8}; x += w + spacing; return b; });
   const bottom = Math.min(safe[2], 21);
-  return {frame: {x: Math.round(safe[3] + outer + (available - width) / 2), y: screen.h - bottom - height, w: width, h: height}, buttons,
+  return {frame: {x: Math.round(safe[3] + outer + (phone && search ? 0 : (available - width) / 2)), y: screen.h - bottom - height, w: width, h: height}, buttons,
     search: search ? {x: screen.w - safe[1] - outer - height, w: height} : null};
 }
 
 const SETTLE = {response: 0.4, damping: 0.85}, DRAG = {response: 0.2, damping: 0.85}, LIFT = 8, GATE = 8, CONTENT_SCALE = 0.16;
 const BOUNDS = {response: 0.25, damping: 1, impulse: 0};
 
+const FIELD_CLEAR = {right: 44 / 3, top: 44 / 3, w: 59 / 3, h: 19};
 const LINE = (dpr: number) => Math.ceil(LABEL * (2444 / 2048) * dpr - 1e-9) / dpr;
 
-function TabSymbol({name, width}: {name: string; width: number}) {
+function TabSymbol({name, width, round, at}: {name: string; width: number; round: (v: number) => number; at?: number}) {
+  const dpr = useGlassDpr();
   const fallback = fallbackFrame(name, 18, 'tab'), entry = (useIcon(name, 18, 'tab') ?? (fallback && {frame: fallback})) as {frame: number[]; top?: number} | null;
   if (!entry) return <NamedIcon name={name} size={18} variant="tab" />;
-  return <NamedIcon name={name} size={18} variant="tab" style={{position: 'absolute', left: Math.round((width - entry.frame[0]) / 2), top: entry.top ?? 6}} />;
+  const left = round((width - entry.frame[0]) / 2), icon = <NamedIcon name={name} size={18} variant="tab" style={{position: 'absolute', left, top: entry.top ?? 6}} />;
+  const x = at === undefined ? 0 : (at + left) * dpr, phase = x - Math.floor(x + 1e-6);
+  return phase > 1e-6 ? <span data-lg-unsnapped="" data-lg-phase={`${phase} 0`}>{icon}</span> : icon;
 }
 
-function CentredSymbol({name, side, height = side}: {name: string; side: number; height?: number}) {
-  const fallback = fallbackFrame(name, 18, 'tab'), entry = (useIcon(name, 18, 'tab') ?? (fallback && {frame: fallback})) as {frame: number[]} | null;
-  if (!entry) return <NamedIcon name={name} size={18} variant="tab" />;
-  return <NamedIcon name={name} size={18} variant="tab" style={{position: 'absolute', left: (side - entry.frame[0]) / 2, top: (height - entry.frame[1]) / 2}} />;
+function CentredSymbol({name, side, height = side, variant = 'tab'}: {name: string; side: number; height?: number; variant?: string}) {
+  const fallback = fallbackFrame(name, 18, variant), entry = (useIcon(name, 18, variant) ?? (fallback && {frame: fallback})) as {frame: number[]} | null;
+  if (!entry) return <NamedIcon name={name} size={18} variant={variant} />;
+  return <NamedIcon name={name} size={18} variant={variant} style={{position: 'absolute', left: (side - entry.frame[0]) / 2, top: (height - entry.frame[1]) / 2}} />;
 }
 
 const MORPH = {response: .3, damping: .8, impulse: .016 * (2 * Math.PI / .3) ** 2}, LAYOUT = {response: .3, damping: 1};
@@ -118,8 +123,9 @@ const trackResting = (k: Track, now: number) => resting(k.cx, now) && resting(k.
 const snapTo = (b: Box, now: number): Track => trackTo(null, b, now);
 const CANCEL_PRESS: PressHighlight = {light: .75, dark: 1, seconds: 0, tracks: (el, x, y) => { const p = localPoint(el, x, y); return p.x >= -15 && p.x < p.w + 15 && p.y >= -15 && p.y < p.h + 15; }};
 
-function bandAtOf(b: {collapse: boolean; t0: number; from: number; c: Chan | null}, now: number, accTop: number) {
-  if (b.collapse) { const e = now - b.t0; return e < 67 ? b.from : e < 820 ? accTop : null; }
+type Band = {collapse: boolean; t0: number; from: number; c: Chan | null};
+function bandAtOf(b: Band, now: number, accTop: number) {
+  if (b.collapse && !b.c) { const e = now - b.t0; return e < 67 ? b.from : e < 820 ? accTop : null; }
   return resting(b.c!, now) ? null : at(b.c!, now).x;
 }
 
@@ -135,7 +141,8 @@ export type TabViewProps<T> = {
   children: ReactNode;
   /** The screen's safe area in CSS px, [top, right, bottom, left]: what it presents stays inside it. Default [62, 0, 34, 0], a phone in portrait. */
   safeArea?: [number, number, number, number];
-  /** With a `<Tab role="search">`: the search field's text; the field takes the bar's place while that tab is selected. */
+  /** The query for a `<Tab role="search">`. When the page hosts the field, an explicit `<SearchBar>`
+   *  on that page takes precedence and uses its own binding. */
   searchText?: string;
   /** Called as the search text changes. */
   onSearchTextChange?: (text: string) => void;
@@ -195,9 +202,15 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   flushLoose();
   const [ownSidebar, setOwnSidebar] = useState(defaultSidebarOpen), sidebarOpen = givenSidebar ?? ownSidebar;
   const setSidebarOpen = (v: boolean) => { if (givenSidebar === undefined) setOwnSidebar(v); if (v !== sidebarOpen) onSidebarOpenChange?.(v); };
-  const tabs = all.filter((t) => t.role !== 'search'), searchTab = all.find((t) => t.role === 'search') ?? null;
+  const compactNow = useGlassSizeClass() !== 'regular', unifiedSearch = !!useGlassPlatform().searchTabUnified && compactNow;
+  const items = unifiedSearch ? all : all.filter((t) => t.role !== 'search');
+  const tabs = unifiedSearch ? items.map((t) => t.role === 'search' && t.icon == null ? {...t, icon: 'magnifyingglass'} : t) : items;
+  const searchTab = unifiedSearch ? null : all.find((t) => t.role === 'search') ?? null;
+  const [room, setRoom] = useState<number | undefined>(undefined), [topEditing, setTopEditing] = useState(false);
+  const tabSearchProps = useMemo(() => ({text: searchText, onTextChange: (v: string) => onSearchTextChange?.(v), prompt: searchPrompt, room, onActiveChange: setTopEditing}), [searchText, onSearchTextChange, searchPrompt, room]);
   const [own, setOwn] = useState<T | undefined>(defaultSelection ?? all[0]?.value), value = selection ?? own;
-  const page = Math.max(0, all.findIndex((t) => Object.is(t.value, value))), searching = !!searchTab && Object.is(searchTab.value, value);
+  const [from, setFrom] = useState<number | null>(null);
+  const page = from ?? Math.max(0, all.findIndex((t) => Object.is(t.value, value))), searching = !!searchTab && Object.is(searchTab.value, value);
   const [ownMin, setOwnMin] = useState(false), minimized = !searchTab && (givenMin ?? ownMin), circled = searching || minimized;
   const setMinimized = (v: boolean) => { if (givenMin === undefined) setOwnMin(v); if (v !== minimized) onMinimizedChange?.(v); };
   const lastBar = useRef(0), found = tabs.findIndex((t) => Object.is(t.value, value));
@@ -205,10 +218,24 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   const index = found >= 0 ? found : Math.min(lastBar.current, Math.max(0, tabs.length - 1));
   const scheme = useGlassScheme() as 'light' | 'dark', dpr = useGlassDpr(), platform = useGlassPlatform();
   const scope = useFrameScope();
-  const regular = useGlassSizeClass() === 'regular';
+  const phone = useGlassIdiom() === 'phone', regular = useGlassSizeClass() === 'regular';
   const root = useRef<HTMLDivElement>(null), measurers = useRef<HTMLDivElement>(null), pages = useRef<(HTMLDivElement | null)[]>([]), bars = useRef<HTMLDivElement>(null);
   const [hiddenBy, setHiddenBy] = useState<Record<number, boolean>>({});
   const reporters = useMemo(() => all.map((_, i) => (h: boolean) => setHiddenBy((s) => (!!s[i] === h ? s : {...s, [i]: h}))), [all.length]);
+  const reselectors = useMemo(() => all.map(() => {
+    const stacks = new Set<() => boolean>();
+    const register = (pop: () => boolean) => { stacks.add(pop); return () => { stacks.delete(pop); }; };
+    return {register, pop: () => stacks.size === 1 && [...stacks][0]()};
+  }), [all.length]);
+  const reselect = () => {
+    const panel = pages.current[page];
+    if (!panel || reselectors[page].pop()) return;
+    const scrolls = Array.from(panel.querySelectorAll<HTMLElement>('[data-lg-scroll]')).filter(el => {
+      const outer = el.parentElement?.closest('[data-lg-scroll]');
+      return el.closest('[role=tabpanel]') === panel && !el.closest('[hidden],[inert],[data-lg-hidden]') && !(outer && panel.contains(outer));
+    });
+    if (scrolls.length === 1) scrolls[0].scrollTo({top: 0, behavior: 'smooth'});
+  };
   const [screen, setScreen] = useState({w: 402, h: 874}), [texts, setTexts] = useState<[number, number][]>([]);
   const measure = () => {
     const el = root.current, pr = measurers.current; if (!el || !pr) return;
@@ -235,8 +262,9 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   });
 
   const ceil = (v: number) => Math.ceil(v * dpr - 1e-6) / dpr;
-  const L = tabBarLayout(tabs.map((_, i) => ceil(texts[i]?.[0] ?? 0)), tabs.map((t) => (t.icon ? 24 : 0)), screen, safeArea, !!searchTab, !!accessory && !searchTab);
-  const ACC = 48, ACC_GAP = 8, accTop = accessory && !searchTab ? ACC + ACC_GAP : 0;
+  const centred = (v: number) => platform.tabRound === 'pixel' ? Math.round(v * dpr + 1e-6) / dpr : Math.round(v);
+  const L = tabBarLayout(tabs.map((_, i) => ceil(texts[i]?.[0] ?? 0)), tabs.map((t) => (t.icon ? 24 : 0)), screen, safeArea, !!searchTab, !!accessory && !searchTab, phone);
+  const ACC = 48, ACC_GAP = 8, inlineGap = platform.tabAccessoryInlineGap ?? ACC_GAP, accTop = accessory && !searchTab ? ACC + ACC_GAP : 0;
   const sa = useRef({p: 0, tag: 2 as 0 | 1 | 2, acc: 0, init: 0, last: 0, idle: 0, touching: false, released: false, wheelAt: -1e9, wheelD: 0, shrinking: 0, pivot: [0, 0] as [number, number],
     hint: {value: 1, velocity: 0, target: 1, response: .1, damping: .8}, t: 0, off: () => {}}).current;
   sa.pivot = [screen.w / 2 - L.frame.x - L.frame.w / 2, (screen.h - (L.frame.y - accTop)) / 2 - accTop - L.frame.h / 2];
@@ -280,7 +308,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
         sa.tag = 1; sa.init = sa.p; delta = Math.max(a, 0);
       }
       if (y <= lo && delta < 0 && sa.init !== 0) { sa.tag = 2; setP(0); }
-      else if (sa.p !== 1) { const p = Math.max(0, Math.min(1, sa.p + delta / 64)); if (p === 1) sa.tag = 2; setP(p); }
+      else if (sa.p !== 1) { const p = Math.max(.01, Math.min(1, sa.p + delta / 64)); if (p === 1) sa.tag = 2; setP(p); }
     };
     const down = () => { sa.touching = true; begin(); };
     const up = () => { sa.touching = false; sa.released = true; clearTimeout(sa.idle); sa.idle = window.setTimeout(end, 120); };
@@ -304,15 +332,35 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   const setMinimizedRef = useRef(setMinimized); setMinimizedRef.current = setMinimized;
   useEffect(() => { sa.p = minimized ? 1 : 0; }, [minimized]);
   const pick = (t: TabProps<T> | null | undefined) => { if (!t || t.disabled) return; setOwn(t.value); if (!Object.is(t.value, value)) onSelectionChange?.(t.value); };
-  const choose = (i: number) => pick(tabs[i]);
+  const switchPages = useSwitchPages(), leaving = useRef<(() => void) | null>(null), idiom = useGlassIdiom(), pageSpec = platform.tabPages?.[idiom];
+  useLayoutEffect(() => () => { leaving.current?.(); leaving.current = null; }, [pageSpec]);
+  const choose = (i: number) => {
+    const t = tabs[i], at = frameNow();
+    if (pageSpec && t && !t.disabled && !searching && !Object.is(t.value, value) && root.current) {
+      leaving.current?.();
+      const run = switchPages(root.current, pageSpec, at);
+      if (run) {
+        setFrom(page);
+        const off = addTicker((now) => {
+          if (now - at < pageSpec.incoming.delay) return true;
+          commit(() => setFrom(null)); run.swapped();
+          return false;
+        }, scope);
+        leaving.current = () => { off(); run.cancel(); setFrom(null); };
+      }
+    }
+    pick(t);
+  };
 
   const content = (i: number, selected: boolean, noIcon = false) => {
-    const t = tabs[i], b = L.buttons[i], tw = ceil(texts[i]?.[selected ? 1 : 0] ?? 0), left = Math.round((b.w - tw) / 2);
+    const t = tabs[i], b = L.buttons[i], tw = ceil(texts[i]?.[selected ? 1 : 0] ?? 0), left = centred((b.w - tw) / 2);
     return (
-      <Vibrant key={i} aria-hidden="true" tone={selected ? 'blue' : 'tab-label'} data-lg-tone-color={selected ? 'page' : undefined} style={{position: 'absolute', left: b.x, top: b.y, width: b.w, height: b.h}}>
-        {noIcon ? null : typeof t.icon === 'string' ? <TabSymbol name={t.icon} width={b.w} />
+      <Vibrant key={i} aria-hidden="true" tone={selected ? 'tab-selected' : 'tab-label'} data-lg-tone-color={selected ? 'page' : undefined} style={{position: 'absolute', left: b.x, top: b.y, width: b.w, height: b.h}}>
+        {noIcon ? null : typeof t.icon === 'string' ? <TabSymbol name={t.icon} width={b.w} round={centred} at={b.x} />
           : t.icon != null && <div style={{position: 'absolute', left: 0, right: 0, top: 6, height: 28, display: 'flex', alignItems: 'center', justifyContent: 'center'}}>{t.icon}</div>}
-        <span style={{position: 'absolute', left, top: 35, lineHeight: `${LINE(dpr)}px`, fontSize: LABEL, fontWeight: selected ? SEMIBOLD : MEDIUM, whiteSpace: 'nowrap'}}>{t.title}</span>
+        {
+}
+        <span data-lg-unsnapped="" style={{position: 'absolute', left, top: 35, lineHeight: `${LINE(dpr)}px`, fontSize: LABEL, fontWeight: selected ? SEMIBOLD : MEDIUM, whiteSpace: 'nowrap'}}>{t.title}</span>
       </Vibrant>
     );
   };
@@ -330,7 +378,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     g.x = {from: p.value, v0: p.velocity, target, t0: t, ...cfg};
   };
   const spec: LensSpec = {rest: [sb.w, sb.h], lifted: [sb.w + 2 * LIFT, sb.h + 2 * LIFT], optical: [sb.w + 2 * LIFT, sb.h + 2 * LIFT], shadow: false, warp: [0, 9],
-    springs: {lift: BOUNDS, unlift: BOUNDS}, blur: 0, large: true, backdrop: {blur: 2, matrix: TAB_SELECTION}};
+    springs: {lift: BOUNDS, unlift: BOUNDS}, blur: 0, large: true, backdrop: {blur: 2, matrix: platform.palette.tabSelection as Record<'light' | 'dark', number[]>}};
   const poseOf = useGlassPose();
   const lens = useLiquidLens(spec, () => [xAt(clock()), CY], dpr, () => {
     const pose = poseOf(tablist.current?.querySelector('[data-lg-flex-host]') ?? null);
@@ -359,10 +407,10 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     return Math.min(hi, Math.max(lo, x)) - a * w + w / 2;
   };
   const down = (e: React.PointerEvent) => {
-    if (g.tracking || !e.isPrimary || circled) return;
+    if (g.tracking || !e.isPrimary || e.button !== 0 || circled) return;
     const [x] = local(e), i = buttonAt(x); if (i < 0) return;
     Object.assign(g, {tracking: true, id: e.pointerId, highlighted: i, anchor: (x - L.buttons[i].x) / L.buttons[i].w, reselect: true, startX: x, settling: false});
-    lens.press();
+    lens.press([centre(i), CY]);
     aim(centre(i), SETTLE, clock());
     kick();
   };
@@ -378,25 +426,33 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   const up = (e: React.PointerEvent) => {
     if (!g.tracking || e.pointerId !== g.id) return;
     g.tracking = false;
-    const to = e.type === 'pointercancel' ? -1 : g.highlighted, next = to >= 0 && !(to === index && !g.reselect) ? to : index;
+    const released = e.type === 'pointerup' && !circled;
+    const hit = released ? buttonAt(local(e)[0]) : -1;
+    const to = hit >= 0 ? hit : g.highlighted;
+    const select = released && tabs[to] && !tabs[to].disabled;
+    const next = select ? to : index;
     g.highlighted = -1;
     shownIndex.current = next;
     aim(centre(next), SETTLE, clock());
     g.settling = true;
-    if (to >= 0) choose(to);
+    if (select && to !== found) choose(to);
+    else if (select && g.reselect) reselect();
     kick();
   };
 
-  const active = lens.active, lb = active ? lens.bounds() : {left: sb.x, top: sb.y, width: sb.w, height: sb.h};
+  const inset = (L.frame.h - 48) / 2, sr = minimized && accTop && platform.tabMinimizeUnselects ? {x: inset, y: inset, w: 48, h: 48} : sb;
+  const active = lens.active, lb = active ? lens.bounds() : {left: sr.x, top: sr.y, width: sr.w, height: sr.h};
   const q = active ? Math.max(0, (lb.width - sb.w) / (2 * LIFT)) : 0;
-  const rest: LensFrame = useMemo(() => ({tint: 'default', provider: 0, recipe: sb.h, inner: [0, 0, 0], key: platform.lens.key[scheme] as number[], fill: platform.lens.fill[scheme] as number[],
-    rest: {opacity: 1, image: null, backdrop: {blur: 2, get matrix() { return TAB_SELECTION[barScheme()]; }}}, warp: 0, blur: 0, large: {H: sb.h + 2 * LIFT, q: 0, curvature: platform.lens.curvature.rest}}),
+  const lq = active && platform.lens.unliftProgress ? Math.max(0, lens.progress()) : q, CL = platform.lens.contentLens;
+  const contentLens = (H: number) => `${CL.height * H * lq} ${CL.amount * H * lq} 11.2${CL.wrapper === undefined ? '' : ` ${CL.wrapper * lq}`}`;
+  const rest: LensFrame = useMemo(() => ({tint: 'default', provider: 0, recipe: sr.h, inner: [0, 0, 0], key: platform.lens.key[scheme] as number[], fill: platform.lens.fill[scheme] as number[],
+    rest: {opacity: 1, image: null, backdrop: {blur: 2, tabSelection: phone && !platform.tabSelectionInside, inside: platform.tabSelectionInside, get matrix() { return platform.palette.tabSelection[barScheme()] as number[]; }}}, warp: 0, blur: 0, large: {H: sr.h + 2 * LIFT, q: 0, curvature: platform.lens.curvature.rest}}),
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  [sb.h, scheme, platform]);
+  [sr.h, scheme, platform, phone]);
   const selectedContent = (i: number) => {
     const b = L.buttons[i], H = sb.h + 2 * LIFT;
     return (
-      <div key={i} data-lg-layer={`1 ${1 + CONTENT_SCALE * q} ${4 * Math.max(0, Math.min(1, p))}`} data-lg-lens={`${0.2 * H * q} ${(-H / 4) * q} 11.2`} style={{position: 'absolute', left: b.x, top: b.y, width: b.w, height: b.h}}>
+      <div key={i} data-lg-layer={`1 ${1 + CONTENT_SCALE * q} 0`} data-lg-lens={contentLens(H)} style={{position: 'absolute', left: b.x, top: b.y, width: b.w, height: b.h}}>
         <div style={{position: 'absolute', left: -b.x, top: -b.y}}>{content(i, true, i === index && carried)}</div>
       </div>
     );
@@ -407,9 +463,11 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   const uid = useId();
   const underKey = useId();
   const flexReset = useGlassFlexReset(), platter = (k: 'a' | 'b' | 'c') => tablist.current?.querySelector<HTMLElement>(`[data-lg-tab-platter="${k}"]`) ?? null;
+  const magnifierLabel = scheme === 'dark' ? 'var(--lg-label-plain)' : 'var(--lg-label)';
   const platterScheme = (k: 'a' | 'b'): GlassScheme => { const v = platter(k)?.dataset.glassScheme; return v === 'dark' || v === 'light' ? v : barScheme(); };
   const backEntry = useIcon(typeof back?.icon === 'string' ? back.icon : '', 18, 'tab') as {frame: number[]; top?: number} | null;
   const iconFrame = (_t: unknown) => (backEntry ? [backEntry.frame[0], backEntry.frame[1], backEntry.top ?? 6] : [28, 28, 6]);
+  const ownMagnifier = useIcon('magnifyingglass', 18, 'tabsearch'), tabMagnifier = useIcon('magnifyingglass', 18, 'tab'), magnifier = !ownMagnifier && tabMagnifier ? 'tab' : 'tabsearch';
   const circleGlyph = (i: ReactNode | string) => typeof i === 'string' ? <CentredSymbol name={i} side={S} />
     : <div style={{position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center'}}>{i}</div>;
   const matchedGlyph = (i: ReactNode | string) => typeof i === 'string' ? <NamedIcon name={i} size={18} variant="tab" />
@@ -418,7 +476,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     if (accTop) {
       if (!minimized) return {a: {x: 0, y: 0, w: L.frame.w, h: L.frame.h}, b: {x: 0, y: -accTop, w: L.frame.w, h: ACC}, c: null};
       const y = screen.h - Math.min(safeArea[2], 28) - S - L.frame.y;
-      return {a: {x: 28 - L.frame.x, y, w: S, h: S}, b: {x: 28 + S + ACC_GAP - L.frame.x, y, w: screen.w - safeArea[1] - safeArea[3] - 2 * 28 - S - ACC_GAP, h: S}, c: null};
+      return {a: {x: 28 - L.frame.x, y, w: S, h: S}, b: {x: 28 + S + inlineGap - L.frame.x, y, w: screen.w - safeArea[1] - safeArea[3] - 2 * 28 - S - inlineGap, h: S}, c: null};
     }
     if (!L.search) return {a: {x: 0, y: 0, w: L.frame.w, h: L.frame.h}, b: {x: 0, y: 0, w: 0, h: 0}, c: null};
     if (!searching) return {a: {x: 0, y: 0, w: L.frame.w, h: L.frame.h}, b: {x: L.search.x - L.frame.x, y: 0, w: L.search.w, h: L.frame.h}, c: null};
@@ -431,9 +489,9 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     c: null as Track | null, lc: null as Track | null, cp: null as Chan | null, closing: null as Box | null, p: null as Chan | null,
     icon: null as Track | null, mag: null as Track | null, fw: 286, follow: false, loop: frameLoop(scope),
     accLate: null as {at: number; apply: (t: number, b: Track) => Track} | null,
-    band: null as {collapse: boolean; t0: number; from: number; c: Chan | null} | null, bandLoop: frameLoop(scope), bandOn: false,
+    tone: null as Chan | null, band: null as Band | null, bandLoop: frameLoop(scope), bandOn: false,
     screen: null as {w: number; h: number} | null, regular: null as boolean | null}).current;
-  const bandAt = (b: {collapse: boolean; t0: number; from: number; c: Chan | null}, t: number) => bandAtOf(b, t, accTop);
+  const bandAt = (b: Band, t: number) => bandAtOf(b, t, accTop);
   const now = clock() * 1000, T = targets(), modeChanged = m.mode !== null && m.mode !== circled;
   const resized = m.screen !== null && (m.screen.w !== screen.w || m.screen.h !== screen.h || m.regular !== regular);
   m.screen = screen; m.regular = regular;
@@ -469,7 +527,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   if (resized) { m.a = snapTo(T.a, now); m.b = snapTo(T.b, now); }
   else if (m.follow) { m.a = m.la; m.b = m.lb; }
   else {
-    m.a = m.a ? trackTo(m.a, la, now) : snapTo(T.a, now);
+    m.a = m.a ? trackTo(m.a, la, now, !!accTop && !!platform.tabMinimizeKick) : snapTo(T.a, now);
     if (!accTop || !m.b) m.b = m.b ? trackTo(m.b, lbx, now) : snapTo(T.b, now);
   }
   const missingIn = (f: Box): Box => ({x: f.x + f.w / 2 - S * .2, y: f.y + f.h / 2 - S * .2, w: S * .4, h: S * .4});
@@ -485,22 +543,26 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   if (m.lc) m.c = resized ? snapTo(boxOf(m.lc, now), now) : trackTo(m.c, boxOf(m.lc, now), now);
   if (m.closing && m.cp && m.c && resting(m.cp, now) && trackResting(m.c, now)) { m.c = m.lc = m.cp = null; m.closing = null; }
   m.p = resized ? chan(circled ? 1 : 0, now) : steerTo(m.p, circled ? 1 : 0, now, true);
-  const iconBar = (() => { const b0 = L.buttons[index] ?? {x: 0, y: 4, w: 0, h: 54}, f = iconFrame(back); return {x: b0.x + Math.round((b0.w - f[0]) / 2), y: b0.y + (f[2] ?? 6), w: f[0], h: f[1]}; })();
+  const iconBar = (() => { const b0 = L.buttons[index] ?? {x: 0, y: 4, w: 0, h: 54}, f = iconFrame(back); return {x: b0.x + centred((b0.w - f[0]) / 2), y: b0.y + (f[2] ?? 6), w: f[0], h: f[1]}; })();
   const iconCircle = (() => { const f = iconFrame(back); return {x: (S - f[0]) / 2, y: (S - f[1]) / 2, w: f[0], h: f[1]}; })();
   const magCircle = {x: (L.search?.w ?? 62) / 2 - 14, y: (L.frame.h - 26.67) / 2, w: 28, h: 26.67}, magField = {x: 13, y: 14.33, w: 20.33, h: 18.67};
   m.icon = resized || !m.icon ? snapTo(circled ? iconCircle : iconBar, now) : !modeChanged ? m.icon : trackTo(m.icon, circled ? iconCircle : iconBar, now, true);
   m.mag = resized || !m.mag ? snapTo(searching ? magField : magCircle, now) : !modeChanged ? m.mag : trackTo(m.mag, searching ? magField : magCircle, now, true);
+  if (modeChanged && accTop) m.tone = {from: 0, v: 0, to: 1, t0: now, ...POCKET_EXPAND};
   if (modeChanged && accTop) {
     const minRel = screen.h - Math.min(safeArea[2], 28) - S - L.frame.y + accTop, cur = m.band ? bandAt(m.band, now) ?? (circled ? 0 : minRel) : circled ? 0 : minRel;
-    m.band = circled ? {collapse: true, t0: now, from: cur, c: null} : {collapse: false, t0: now, from: cur, c: {from: cur, v: 0, to: 0, t0: now, ...POCKET_EXPAND}};
+    const follows = platform.tabEdgeFollows;
+    m.band = follows ? {collapse: circled, t0: now, from: cur, c: {from: cur, v: 0, to: circled ? minRel : 0, t0: now, ...POCKET_EXPAND}}
+      : circled ? {collapse: true, t0: now, from: cur, c: null} : {collapse: false, t0: now, from: cur, c: {from: cur, v: 0, to: 0, t0: now, ...POCKET_EXPAND}};
     m.bandOn = true;
   }
   m.mode = circled;
   const val = (c: Chan) => (resting(c, now) ? c.to : at(c, now).x);
   const A = boxOf(m.a, now), B = boxOf(m.b, now), C = m.c && m.lc ? boxOf(m.c, now) : null, p = val(m.p), cp = m.cp ? val(m.cp) : 0;
+  const toneFrom = m.tone && !resting(m.tone, now) ? at(m.tone, now).x.toFixed(4) : undefined;
   const icon = boxOf(m.icon, now), mag = boxOf(m.mag, now);
   const tracks = () => [m.a!, m.b!, m.la!, m.lb!, m.icon!, m.mag!, ...(m.c ? [m.c, m.lc!] : [])];
-  const settled = (t: number) => !m.accLate && tracks().every((k) => trackResting(k, t)) && resting(m.p!, t) && (!m.cp || resting(m.cp, t));
+  const settled = (t: number) => !m.accLate && tracks().every((k) => trackResting(k, t)) && resting(m.p!, t) && (!m.cp || resting(m.cp, t)) && (!m.tone || resting(m.tone, t));
   const morphing = !settled(now) && !!m.p && !(p === (circled ? 1 : 0) && !m.c && settled(now));
   useEffect(() => { if (morphing || m.closing) m.loop.start(() => { commit(() => redraw((v) => v + 1)); return !settled(clock() * 1000) || !!m.closing; }); });
   useEffect(() => () => m.loop.stop(), []);
@@ -508,7 +570,8 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     if (!m.bandOn) return;
     m.bandOn = false;
     m.bandLoop.start(() => {
-      const el = bars.current, v = m.band ? bandAt(m.band, clock() * 1000) : null;
+      const el = bars.current, t = clock() * 1000;
+      const v = m.band ? bandAt(m.band, t) : null;
       if (v === null) { m.band = null; if (el) delete el.dataset.lgBandTop; return false; }
       if (el) el.dataset.lgBandTop = v.toFixed(3);
       return true;
@@ -517,6 +580,9 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   useEffect(() => () => m.bandLoop.stop(), []);
   const fade = (o: number): CSSProperties => { const v = Math.max(0, Math.min(1, o)); return {opacity: v, filter: v < 1 ? `blur(${4 * (1 - v)}px)` : undefined}; };
   const pin = (o: number) => Math.max(0, Math.min(1, o / .65));
+  const stacks = !!accTop && !!platform.tabSymbolsStack;
+  const accMorphs = !!accTop && !!(m.accLate || !resting(m.p, now) || m.a && !trackResting(m.a, now) || m.b && !trackResting(m.b, now));
+  const accOwn = !accTop ? undefined : accMorphs ? (platform.tabAccessoryApart ? 'under' : 'over') : platform.tabAccessoryApart ? 'shared' : undefined;
   const iconMoving = !(trackResting(m.icon, now) && trackResting(m.mag, now) && resting(m.p, now));
   const carried = circled || iconMoving;
   const cancel = () => { onSearchTextChange?.(''); field.current?.blur(); setEditing(false); };
@@ -527,13 +593,13 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     return <div aria-hidden={o < .5 || undefined} data-lg-layer={v < 1 || scaled ? `${v} ${k} ${4 * (1 - v)}` : undefined}
       style={{position: 'absolute', left: 0, top: 0, width: w, height: h, transform: scaled ? `scale(${k})` : undefined, transformOrigin: '0 0', ...fade(o)}}>{children}</div>;
   };
-  const matched = (b: Box, f: number[], el: ReactNode, o: number, tone: 'blue' | 'tab-label' | null, sch: GlassScheme) => {
+  const matched = (b: Box, f: number[], el: ReactNode, o: number, tone: 'tab-selected' | 'tab-label' | 'tab-back' | null, sch: GlassScheme, from?: string) => {
     const sx = b.w / f[0], sy = b.h / f[1], scaled = Math.abs(sx - 1) > 1e-4 || Math.abs(sy - 1) > 1e-4, fill = {position: 'absolute', inset: 0, lineHeight: 0} as const;
-    return <span aria-hidden="true" data-lg-scheme={sch} ref={(e) => present(e, {scale: scaled ? [sx, sy] : undefined})}
+    return <span aria-hidden="true" data-lg-scheme={sch} data-lg-tone-from={from} ref={(e) => present(e, {scale: scaled ? [sx, sy] : undefined})}
       style={{position: 'absolute', left: b.x + (b.w - f[0]) / 2, top: b.y + (b.h - f[1]) / 2, width: f[0], height: f[1], lineHeight: 0, opacity: tone ? o : undefined}}>
       { }
-      {tone ? <Vibrant tone={tone} data-lg-tone-color={tone === 'blue' ? 'page' : undefined} style={fill}>{el}</Vibrant>
-        : <GlassLayer style={fill}><span style={{...fill, color: toneCSS('label', sch, true, platform), opacity: o}}>{el}</span></GlassLayer>}
+      {tone ? <Vibrant tone={tone} data-lg-tone-color={tone === 'tab-selected' || tone === 'tab-back' ? 'page' : undefined} style={fill}>{el}</Vibrant>
+        : <GlassLayer style={fill}><span style={{...fill, color: toneCSS('label', sch, scheme === 'dark', platform), opacity: o}}>{el}</span></GlassLayer>}
     </span>;
   };
 
@@ -544,27 +610,30 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
       </div>
       { }
       {all.map((t, i) => (
-        <div key={i} ref={(e) => { pages.current[i] = e; }} role="tabpanel" id={`${uid}-panel-${i}`} aria-labelledby={t.role === 'search' ? undefined : `${uid}-tab-${tabs.indexOf(t)}`}
-          aria-label={t.role === 'search' ? t.title : undefined} aria-hidden={i !== page || undefined} inert={i !== page || undefined}
+        <div key={i} ref={(e) => { pages.current[i] = e; }} role="tabpanel" id={`${uid}-panel-${i}`} aria-labelledby={t.role === 'search' && !unifiedSearch ? undefined : `${uid}-tab-${tabs.findIndex((b) => Object.is(b.value, t.value))}`}
+          aria-label={t.role === 'search' && !unifiedSearch ? t.title : undefined} aria-hidden={i !== page || undefined} inert={i !== page || undefined}
           {...(i === page ? {} : {'data-lg-hidden': ''})} style={{position: 'absolute', inset: 0, visibility: i === page ? undefined : 'hidden'}}>
-          <TabBarVisibility.Provider value={reporters[i]}>{t.children}</TabBarVisibility.Provider>
+          <TabBarVisibility.Provider value={reporters[i]}><TabReselect.Provider value={reselectors[i].register}>
+            {t.role === 'search'
+              ? <TabSearchContext.Provider value={unifiedSearch || regular ? tabSearchProps : null}>{t.children}</TabSearchContext.Provider> : t.children}
+          </TabReselect.Provider></TabBarVisibility.Provider>
         </div>
       ))}
       {regular && <TopTabBar tabs={tabs} sections={sections} searchTab={searchTab} index={index} searching={searching} choose={choose} pickSearch={() => pick(searchTab)}
         tabId={(i) => `${uid}-tab-${i}`} panelId={(t) => `${uid}-panel-${all.indexOf(t)}`} screen={screen} safeArea={safeArea} page={() => pages.current[page] ?? null}
-        accessory={accessory} hidden={!!hiddenBy[page]} sidebarAdaptable={sidebarAdaptable} sidebarOpen={sidebarOpen} onSidebarOpenChange={setSidebarOpen} />}
+        accessory={accessory} hidden={!!hiddenBy[page]} away={topEditing && searching} onRoom={setRoom} sidebarAdaptable={sidebarAdaptable} sidebarOpen={sidebarOpen} onSidebarOpenChange={setSidebarOpen} />}
       { }
       {!regular && <div ref={bars} data-lg-edge="bottom" {...(hiddenBy[page] ? {'data-lg-hidden': '', inert: true} : {})} style={{position: 'absolute', left: 0, right: 0, top: L.frame.y - accTop, bottom: 0, pointerEvents: 'none', visibility: hiddenBy[page] ? 'hidden' : undefined}}>
         <Tabs.List ref={tablist} activateOnFocus onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}
           data-lg-flex-scope="" style={{position: 'absolute', left: L.frame.x, top: accTop, width: L.frame.w, height: L.frame.h, pointerEvents: 'auto', touchAction: touch, userSelect: 'none'}}>
           <GlassContainer spacing={6} animation={null} backdrop={lifted ? undefined : bars}>
             { }
-            <Glass data-lg-tab-platter="a" data-lg-under-source={underKey} glassId="tab-bar" radius="capsule" bar interactive data-lg-flex-host="" data-lg-uikit-platter="" role={searching ? 'tab' : undefined} aria-label={searching ? back?.title : undefined}
+            <Glass data-lg-tab-platter="a" data-lg-tab-luma={phone && !platform.tabSelectionInside && !searchTab && !accTop && !circled ? '' : undefined} data-lg-tone-from={circled ? undefined : toneFrom} data-lg-under-source={underKey} glassId="tab-bar" radius="capsule" bar interactive data-lg-flex-host="" data-lg-uikit-platter="" role={searching ? 'tab' : undefined} aria-label={searching ? back?.title : undefined}
               onPointerDown={circled ? (e) => e.stopPropagation() : undefined} onClick={searching ? () => { setEditing(false); choose(index); } : minimized ? () => setMinimized(false) : undefined}
               style={{position: 'absolute', left: A.x, top: A.y, width: A.w, height: A.h, overflow: iconMoving ? 'hidden' : undefined}}>
               {p < 1 && preview(A, L.frame.w, L.frame.h, 1 - p, <>
                 {tabs.map((_, i) => content(i, false))}
-                {!circled && tabs.map((t, i) => (
+                {!circled && items.map((t, i) => (
                   <Tabs.Tab key={i} value={i} nativeButton={false} data-lg-ring="" disabled={t.disabled} id={`${uid}-tab-${i}`} aria-controls={`${uid}-panel-${all.indexOf(t)}`} aria-label={t.title} render={<div />}
                     style={{position: 'absolute', left: L.buttons[i].x, top: L.buttons[i].y, width: L.buttons[i].w, height: L.buttons[i].h}} />
                 ))}
@@ -574,10 +643,10 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
               { }
               { }
               {minimized && !iconMoving && back?.icon != null && <Vibrant aria-hidden="true" tone="blue" data-lg-tone-color="page" style={{position: 'absolute', inset: 0}}>{circleGlyph(back.icon)}</Vibrant>}
-              {searching && !iconMoving && back?.icon != null && <Vibrant aria-hidden="true" tone="tab-label" style={{position: 'absolute', inset: 0}}>{circleGlyph(back.icon)}</Vibrant>}
+              {searching && !iconMoving && back?.icon != null && <Vibrant aria-hidden="true" tone="tab-back" data-lg-tone-color="page" style={{position: 'absolute', inset: 0}}>{circleGlyph(back.icon)}</Vibrant>}
             </Glass>
             { }
-            {accTop > 0 && <Glass data-lg-tab-platter="b" glassId="tab-accessory" radius="capsule" bar interactive data-lg-uikit-platter="" onPointerDown={(e) => e.stopPropagation()}
+            {accTop > 0 && <Glass data-lg-tab-platter="b" glassId="tab-accessory" radius="capsule" bar interactive data-lg-uikit-platter="" data-lg-own-glass={accOwn} onPointerDown={(e) => e.stopPropagation()}
               style={{position: 'absolute', left: B.x, top: B.y, width: B.w, height: B.h, overflow: 'hidden'}}>
               <div style={{position: 'absolute', inset: 0}}>{accessory}</div>
             </Glass>}
@@ -588,13 +657,19 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
               {p > 0 && preview(B, m.fw, S, p, <>
                 <input ref={field} type="search" className="lg-search-input" value={searchText} placeholder={searchPrompt} aria-label={searchPrompt} enterKeyHint="search" tabIndex={searching ? 0 : -1}
                   onChange={(e) => onSearchTextChange?.(e.target.value)} onFocus={() => setEditing(true)} onKeyDown={(e) => { if (e.key === 'Escape') cancel(); }}
-                  style={{position: 'absolute', left: 41.33, top: 14, right: 16, height: 20.333,
-                    fontSize: 17, lineHeight: '20.333px', color: 'var(--lg-label)', caretColor: 'rgb(20, 111, 225)'}} />
+                  style={{position: 'absolute', left: 41.33, top: 14, right: searchText ? FIELD_CLEAR.right + FIELD_CLEAR.w + 4 : 16, height: 20.333,
+                    fontSize: 17, lineHeight: '20.333px', color: 'var(--lg-label-plain)', caretColor: 'rgb(20, 111, 225)', '--lg-prompt': 'transparent'} as CSSProperties} />
+                {!searchText && <Vibrant aria-hidden="true" tone="tab-prompt" data-lg-tone-color="page" style={{position: 'absolute', left: 41.33, top: 14, height: 20.333, fontSize: 17, lineHeight: '20.333px', whiteSpace: 'pre', pointerEvents: 'none'}}>{searchPrompt}</Vibrant>}
+                {searchText && <BaseButton nativeButton={false} render={<span />} data-lg-ring="" aria-label="Clear text" tabIndex={searching ? 0 : -1}
+                  onPointerDown={(e) => e.preventDefault()} onClick={() => { onSearchTextChange?.(''); field.current?.focus(); }}
+                  style={{position: 'absolute', right: FIELD_CLEAR.right, top: FIELD_CLEAR.top, width: FIELD_CLEAR.w, height: FIELD_CLEAR.h, color: 'var(--lg-label-plain)', lineHeight: 0, cursor: 'default'}}>
+                  <NamedIcon name="xmark.circle.fill" size={17} />
+                </BaseButton>}
               </>)}
               { }
-              {!iconMoving && (searching ? <span aria-hidden="true" style={{position: 'absolute', left: 13, top: 14.33, color: toneCSS('label', platterScheme('b'), true, platform), lineHeight: 0}}><NamedIcon name="magnifyingglass" size={17} /></span>
+              {!iconMoving && (searching ? <span aria-hidden="true" style={{position: 'absolute', left: 13, top: 14.33, color: magnifierLabel, lineHeight: 0}}><NamedIcon name="magnifyingglass" size={17} /></span>
                 : <Vibrant aria-hidden="true" tone="tab-label" style={{position: 'absolute', inset: 0}}>
-                  {typeof searchTab.icon === 'string' || searchTab.icon == null ? <CentredSymbol name={typeof searchTab.icon === 'string' ? searchTab.icon : 'magnifyingglass'} side={L.search.w} height={L.frame.h} />
+                  {typeof searchTab.icon === 'string' || searchTab.icon == null ? <CentredSymbol name={typeof searchTab.icon === 'string' ? searchTab.icon : 'magnifyingglass'} side={L.search.w} height={L.frame.h} variant={(searchTab.icon ?? 'magnifyingglass') === 'magnifyingglass' ? magnifier : 'tab'} />
                     : <div style={{position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center'}}>{searchTab.icon}</div>}
                 </Vibrant>)}
             </Glass>}
@@ -608,31 +683,31 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
           { }
           {
 }
-          {p < 1 && <div data-lg-group="" ref={(el) => { const mv = p > 0 || iconMoving, k = circled || accTop ? A.h / L.frame.h : A.w / L.frame.w, sc = mv && Math.abs(k - 1) > 1e-4;
-            present(el, {opacity: p > 0 ? Math.max(0, 1 - p) : undefined, x: mv ? A.x - (sc ? (1 - k) * L.frame.w / 2 : 0) : undefined,
+          {p < 1 && <div data-lg-group="blur" data-lg-tone-from={circled ? undefined : toneFrom} ref={(el) => { const mv = p > 0 || iconMoving, k = circled || accTop ? A.h / L.frame.h : A.w / L.frame.w, sc = mv && Math.abs(k - 1) > 1e-4;
+            present(el, {opacity: p > 0 ? Math.max(0, 1 - p) : undefined, blur: p > 0 ? 4 * Math.min(1, p) * (sc ? k : 1) : undefined, x: mv ? A.x - (sc ? (1 - k) * L.frame.w / 2 : 0) : undefined,
               y: mv ? A.y - (sc ? (1 - k) * L.frame.h / 2 : 0) : undefined, scale: sc ? [k, k] : undefined}); }} style={{position: 'absolute', inset: 0, pointerEvents: 'none'}}><GlassContainer spacing={0} animation={null} live={adapted}>
             {
 }
             {active ? lens.element(barScheme(), 'default', undefined, {children: tabs.map((_, i) => selectedContent(i))})
-              : <Glass lens={rest} radius="capsule" style={{position: 'absolute', left: sb.x, top: sb.y, width: sb.w, height: sb.h, pointerEvents: 'none'}}>
-                <div style={{position: 'absolute', left: -sb.x, top: -sb.y}}>{tabs.map((_, i) => selectedContent(i))}</div>
+              : <Glass lens={rest} radius="capsule" style={{position: 'absolute', left: sr.x, top: sr.y, width: sr.w, height: sr.h, pointerEvents: 'none'}}>
+                <div style={{position: 'absolute', left: -sr.x, top: -sr.y}}>{tabs.map((_, i) => selectedContent(i))}</div>
               </Glass>}
           </GlassContainer></div>}
           {
 }
           { }
-          {iconMoving && <div aria-hidden="true" data-lg-under={underKey} style={{position: 'absolute', left: -L.frame.x, top: -L.frame.y, width: screen.w, height: screen.h, pointerEvents: 'none'}}>
+          {iconMoving && <div aria-hidden="true" data-lg-under={stacks ? undefined : underKey} style={{position: 'absolute', left: -L.frame.x, top: -L.frame.y, width: screen.w, height: screen.h, pointerEvents: 'none'}}>
               {back?.icon != null && <>
                 { }
-                {matched({...icon, x: L.frame.x + A.x + icon.x, y: L.frame.y + A.y + icon.y}, iconFrame(back), matchedGlyph(back.icon), 1, 'blue', platterScheme('a'))}
-                {matched({...icon, x: L.frame.x + A.x + icon.x, y: L.frame.y + A.y + icon.y}, iconFrame(back), matchedGlyph(back.icon), pin(circled ? p : 1 - p), searching ? 'tab-label' : 'blue', platterScheme('a'))}
+                {matched({...icon, x: L.frame.x + A.x + icon.x, y: L.frame.y + A.y + icon.y}, iconFrame(back), matchedGlyph(back.icon), stacks ? pin(circled ? 1 - p : p) : 1, 'tab-selected', platterScheme('a'))}
+                {matched({...icon, x: L.frame.x + A.x + icon.x, y: L.frame.y + A.y + icon.y}, iconFrame(back), matchedGlyph(back.icon), pin(circled ? p : 1 - p), searching ? 'tab-back' : 'tab-selected', platterScheme('a'), toneFrom)}
               </>}
               {L.search && <>
                 { }
                 {matched({...mag, x: L.frame.x + B.x + mag.x, y: L.frame.y + B.y + mag.y}, searching ? [27.67, 26.67] : [20.33, 18.67],
-                  searching ? <NamedIcon name="magnifyingglass" size={18} variant="tab" /> : <NamedIcon name="magnifyingglass" size={17} />, 1, searching ? 'blue' : null, platterScheme('b'))}
+                  searching ? <NamedIcon name="magnifyingglass" size={18} variant={magnifier} /> : <NamedIcon name="magnifyingglass" size={17} />, 1, searching ? 'tab-selected' : null, platterScheme('b'))}
                 {matched({...mag, x: L.frame.x + B.x + mag.x, y: L.frame.y + B.y + mag.y}, searching ? [20.33, 18.67] : [27.67, 26.67],
-                  searching ? <NamedIcon name="magnifyingglass" size={17} /> : <NamedIcon name="magnifyingglass" size={18} variant="tab" />, pin(searching ? p : 1 - p), searching ? null : 'tab-label', platterScheme('b'))}
+                  searching ? <NamedIcon name="magnifyingglass" size={17} /> : <NamedIcon name="magnifyingglass" size={18} variant={magnifier} />, pin(searching ? p : 1 - p), searching ? null : 'tab-label', platterScheme('b'))}
               </>}
           </div>}
         </Tabs.List>
