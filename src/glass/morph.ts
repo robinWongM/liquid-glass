@@ -485,7 +485,16 @@ export class Morph {
     };
     plan(T0);
     apply(T0);
-    this.planned = () => plan(T0);
+    this.planned = () => {
+      if (host.rowItems) for (const k of tracks) {
+        if (k.kind === 'leave') continue;
+        const {el, last, keys} = k.e;
+        if (!el?.isConnected || !last || last.keys !== keys) return;
+        const live = host.items(el);
+        if (live.length !== last.hosts.length || live.some((node, i) => node !== last.hosts[i].orig)) return;
+      }
+      plan(T0);
+    };
     let first = true;
     const step = () => {
       const T = this.clock();
